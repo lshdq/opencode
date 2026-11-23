@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import {
   AIError,
+  AuthenticationError,
   CompactionPart,
   CompactionCheckpointResponse,
+  ContentPolicyError,
   HttpContext,
   LLMEvent,
   type LLMRequest,
@@ -13,6 +15,7 @@ import {
   TransportError,
   InvalidProviderOutputError,
   InvalidRequestError,
+  QuotaExceededError,
   RateLimitError,
   UnknownProviderError,
   type UserMessage,
@@ -766,6 +769,11 @@ const payloadTooLarge = () =>
 const rateLimited = (retryAfterMs?: number) =>
   new AIError({
     reason: new RateLimitError({ message: "Rate limited", retryAfterMs }),
+  })
+
+const quotaExceeded = (retryAfterMs?: number) =>
+  new AIError({
+    reason: new QuotaExceededError({ message: "Quota exceeded", retryAfterMs }),
   })
 
 const setupOverflowRecovery = Effect.fnUntraced(function* (s: Scenario) {
@@ -3337,6 +3345,55 @@ describe("SessionRunnerLLM", () => {
     expect((yield* s.context).some((message) => message.type === "user" && message.text === "Earlier question")).toBe(
       true,
     )
+  })
+
+  // TC-005: compaction owns a separate policy and wait loop from normal model steps.
+  scenario("recovers compaction after twelve quota failures despite a hook veto", function* (s) {
+    yield* s.llm.push(TestLLM.text("Earlier answer", "quota-compaction-history"))
+    yield* s.runPrompt("Keep this task through quota recovery")
+    s.requests.length = 0
+    yield* s.configTest.setEntries([
+      new Document({
+        type: "document",
+        info: new Info({ retry: new ConfigRetry.Info({ max_delay: 1 }) }),
+      }),
+    ])
+    const hooks = yield* PluginHooks.Service
+    const attempts: number[] = []
+    const retryAttempts = yield* Queue.unbounded<number>()
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.gen(function* () {
+        attempts.push(event.attempt)
+        event.decision = { retry: false }
+        yield* Queue.offer(retryAttempts, event.attempt)
+      }),
+    )
+    yield* s.llm.push(
+      ...Array.from({ length: 12 }, () => Stream.fail(quotaExceeded())),
+      TestLLM.text("## Objective\n- Keep this task through quota recovery", "quota-compaction-summary"),
+    )
+    const admission = yield* s.session.compact({ sessionID }).pipe(Effect.forkChild)
+    for (let index = 0; index < 12; index++) {
+      expect(yield* Queue.take(retryAttempts)).toBe(index + 2)
+      expect((yield* s.messages).find((message) => message.type === "compaction")).toMatchObject({ status: "running" })
+      yield* TestClock.adjust("1 second")
+    }
+    yield* s.session.wait(sessionID)
+    const compaction = yield* Fiber.join(admission)
+
+    expect(s.requests).toHaveLength(13)
+    for (const request of s.requests) expect(request).toEqual(s.requests[0])
+    expect(attempts).toEqual(Array.from({ length: 12 }, (_, index) => index + 2))
+    expect((yield* s.messages).find((message) => message.id === compaction.id)).toMatchObject({
+      status: "completed",
+      summary: "## Objective\n- Keep this task through quota recovery",
+    })
+    const events = yield* recordedEventTypes(sessionID)
+    expect(events.filter((type) => type === Bus.versionedType(SessionEvent.Compaction.Started.type, 1))).toHaveLength(1)
+    expect(events.filter((type) => type === Bus.versionedType(SessionEvent.Compaction.Ended.type, 1))).toHaveLength(1)
+    expect(events).not.toContain(Bus.versionedType(SessionEvent.Compaction.Failed.type, 1))
+    yield* replaySessionProjection(sessionID)
+    expect((yield* s.messages).find((message) => message.id === compaction.id)).toMatchObject({ status: "completed" })
   })
 
   scenario("explains a compaction blocked by the provider", function* (s) {
@@ -6393,37 +6450,47 @@ describe("SessionRunnerLLM", () => {
     })
   }
 
-  scenario("does not start another physical attempt after interruption during retry backoff", function* (s) {
-    yield* s.admit("Interrupt retry backoff")
-    yield* s.llm.push(Stream.fail(providerUnavailable()), TestLLM.text("Must not run", "unused-retry"))
-    const scheduled = yield* subscribeRetries(s)
-    const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* Queue.take(scheduled)
-    yield* s.session.interrupt(sessionID)
-    const exit = yield* Fiber.await(run)
-    expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
-    yield* TestClock.adjust("1 minute")
-    expect(s.requests).toHaveLength(1)
-    const events = yield* recordedEventTypes(sessionID)
-    expect(events.filter((type) => type === "session.retry.scheduled.1")).toHaveLength(1)
-    expect(events).not.toContain("session.synthetic.1")
-  })
+  for (const failure of [providerUnavailable, quotaExceeded]) {
+    scenario(
+      `does not start another physical attempt after interruption during retry backoff for ${failure.name}`,
+      function* (s) {
+        yield* s.admit("Interrupt retry backoff")
+        yield* s.llm.push(Stream.fail(failure()), TestLLM.text("Must not run", "unused-retry"))
+        const scheduled = yield* subscribeRetries(s)
+        const run = yield* s.resume.pipe(Effect.forkChild)
+        yield* Queue.take(scheduled)
+        yield* s.session.interrupt(sessionID)
+        const exit = yield* Fiber.await(run)
+        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+        yield* TestClock.adjust("1 minute")
+        expect(s.requests).toHaveLength(1)
+        const events = yield* recordedEventTypes(sessionID)
+        expect(events.filter((type) => type === "session.retry.scheduled.1")).toHaveLength(1)
+        expect(events).not.toContain("session.synthetic.1")
+      },
+    )
+  }
 
-  scenario("immediately interrupts retry backoff when the Location closes without advancing the delay", function* (s) {
-    yield* s.admit("Close Location during retry backoff")
-    yield* s.llm.push(Stream.fail(rateLimited(300_000)), TestLLM.text("Must not run", "unused-location-retry"))
-    const scheduled = yield* subscribeRetries(s)
-    const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* Queue.take(scheduled)
+  for (const failure of [rateLimited, quotaExceeded]) {
+    scenario(
+      `immediately interrupts retry backoff when the Location closes without advancing the delay for ${failure.name}`,
+      function* (s) {
+        yield* s.admit("Close Location during retry backoff")
+        yield* s.llm.push(Stream.fail(failure(300_000)), TestLLM.text("Must not run", "unused-location-retry"))
+        const scheduled = yield* subscribeRetries(s)
+        const run = yield* s.resume.pipe(Effect.forkChild)
+        yield* Queue.take(scheduled)
 
-    yield* s.closeLocation
-    const exit = yield* Fiber.await(run)
-    expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
-    expect(s.requests).toHaveLength(1)
-    const events = yield* recordedEventTypes(sessionID)
-    expect(events.filter((type) => type === "session.retry.scheduled.1")).toHaveLength(1)
-    expect(events).not.toContain("session.synthetic.1")
-  })
+        yield* s.closeLocation
+        const exit = yield* Fiber.await(run)
+        expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+        expect(s.requests).toHaveLength(1)
+        const events = yield* recordedEventTypes(sessionID)
+        expect(events.filter((type) => type === "session.retry.scheduled.1")).toHaveLength(1)
+        expect(events).not.toContain("session.synthetic.1")
+      },
+    )
+  }
 
   scenario("immediately rebuilds once after explicit continuation rejection", function* (s) {
     yield* s.llm.push(Stream.fail(continuationRejected("retry-full")))
@@ -6740,37 +6807,42 @@ describe("SessionRunnerLLM", () => {
     ])
   })
 
-  scenario("retries after a mid-stream rate limit honoring retry-after without partial text", function* (s) {
-    yield* s.admit("Continue after rate limit")
-    yield* s.llm.push(
-      TestLLM.failAfter(
-        rateLimited(5_000),
-        LLMEvent.stepStart({ index: 0 }),
-        LLMEvent.textStart({ id: "rate-limited-partial" }),
-        LLMEvent.textDelta({ id: "rate-limited-partial", text: "Partial" }),
-      ),
-    )
-    yield* s.llm.push(TestLLM.text("Recovered", "rate-limit-continuation"))
+  for (const failure of [rateLimited, quotaExceeded]) {
+    scenario(`retries after mid-stream ${failure.name} honoring retry-after without partial text`, function* (s) {
+      yield* s.admit("Continue after provider limit")
+      yield* s.llm.push(
+        TestLLM.failAfter(
+          failure(5_000),
+          LLMEvent.stepStart({ index: 0 }),
+          LLMEvent.textStart({ id: "rate-limited-partial" }),
+          LLMEvent.textDelta({ id: "rate-limited-partial", text: "Partial" }),
+        ),
+      )
+      yield* s.llm.push(TestLLM.text("Recovered", "rate-limit-continuation"))
 
-    const scheduled = yield* subscribeRetries(s)
-    const run = yield* s.resume.pipe(Effect.forkChild)
-    yield* Queue.take(scheduled)
-    yield* TestClock.adjust("4999 millis")
-    expect(s.requests).toHaveLength(1)
-    yield* TestClock.adjust("1 millis")
-    yield* Fiber.join(run)
+      const scheduled = yield* subscribeRetries(s)
+      const run = yield* s.resume.pipe(Effect.forkChild)
+      yield* Queue.take(scheduled)
+      yield* TestClock.adjust("4999 millis")
+      expect(s.requests).toHaveLength(1)
+      yield* TestClock.adjust("1 millis")
+      yield* Fiber.join(run)
 
-    expect(s.requests).toHaveLength(2)
-    expect(s.requests[1]?.messages).toMatchObject([
-      { role: "user", content: [{ type: "text", text: "Continue after rate limit" }] },
-    ])
-    expect(yield* recordedEventTypes(sessionID)).toContain("session.retry.scheduled.1")
-    expect(yield* s.context).toMatchObject([
-      Expected.user("Continue after rate limit"),
-      Expected.assistant({ finish: "error", error: { type: "provider.rate-limit" } }, [Expected.text("Partial")]),
-      Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
-    ])
-  })
+      expect(s.requests).toHaveLength(2)
+      expect(s.requests[1]?.messages).toMatchObject([
+        { role: "user", content: [{ type: "text", text: "Continue after provider limit" }] },
+      ])
+      expect(yield* recordedEventTypes(sessionID)).toContain("session.retry.scheduled.1")
+      expect(yield* s.context).toMatchObject([
+        Expected.user("Continue after provider limit"),
+        Expected.assistant(
+          { finish: "error", error: { type: failure === rateLimited ? "provider.rate-limit" : "provider.quota" } },
+          [Expected.text("Partial")],
+        ),
+        Expected.assistant({ finish: "stop" }, [Expected.text("Recovered")]),
+      ])
+    })
+  }
 
   scenario("retries after an unrecognized mid-stream provider failure when no tool ran", function* (s) {
     const failure = new AIError({ reason: new UnknownProviderError({ message: "Provider returned error" }) })
@@ -7119,16 +7191,85 @@ describe("SessionRunnerLLM", () => {
     expect((yield* s.context).filter((message) => message.type === "assistant")).toHaveLength(2)
   })
 
-  scenario("does not retry non-eligible provider failures", function* (s) {
-    const failure = invalidRequest()
-    yield* s.llm.push(Stream.fail(failure))
+  // TC-006: classification must remain terminal through the real runner, not only in policy tests.
+  for (const reason of [
+    new InvalidRequestError({ message: "Invalid request" }),
+    new AuthenticationError({ message: "Unauthorized" }),
+    new ContentPolicyError({ message: "Blocked" }),
+    new TransportError({
+      message: "Accepted write failed",
+      transport: "websocket",
+      operation: "write",
+      delivery: "accepted",
+    }),
+  ]) {
+    scenario(`does not retry non-eligible provider failures for ${reason._tag}`, function* (s) {
+      const failure = new AIError({ reason })
+      yield* s.llm.push(Stream.fail(failure))
 
-    expect(yield* s.runPrompt("Do not retry").pipe(Effect.flip)).toBe(failure)
-    expect(s.requests).toHaveLength(1)
-    expect(yield* recordedEventTypes(sessionID)).not.toContain("session.retry.scheduled.1")
-  })
+      expect(yield* s.runPrompt("Do not retry").pipe(Effect.flip)).toBe(failure)
+      expect(s.requests).toHaveLength(1)
+      expect(yield* recordedEventTypes(sessionID)).not.toContain("session.retry.scheduled.1")
+    })
+  }
+
+  for (const fiveHour of [false, true]) {
+    scenario(
+      `allows only one hook recovery for explicitly prohibited ${fiveHour ? "five-hour" : "ordinary"} quota retries`,
+      function* (s) {
+        const now = yield* Clock.currentTimeMillis
+        const failure = new AIError({
+          reason: new QuotaExceededError({
+            message: "Do not retry quota",
+            http: new HttpContext({ url: "https://example.test", status: 429, headers: { "x-should-retry": "false" } }),
+            body: fiveHour
+              ? JSON.stringify({
+                  error: { type: "GoUsageLimitError" },
+                  metadata: { limitName: "5 hour", resetsAt: new Date(now + 3_600_000).toISOString() },
+                })
+              : undefined,
+          }),
+        })
+        const hooks = yield* PluginHooks.Service
+        const attempts: number[] = []
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            expect(event.decision.retry).toBe(false)
+            attempts.push(event.attempt)
+            event.decision = { retry: true, delay: 0 }
+          }),
+        )
+        yield* s.admit("Respect the provider retry prohibition")
+        yield* s.llm.push(Stream.fail(failure), Stream.fail(failure), TestLLM.text("Must not run", "prohibited-quota"))
+        const scheduled = yield* subscribeRetries(s)
+        const run = yield* s.resume.pipe(Effect.flip, Effect.forkChild)
+        yield* Queue.take(scheduled)
+        yield* TestClock.adjust("1 second")
+        expect(yield* Fiber.join(run)).toBe(failure)
+        yield* TestClock.adjust("5 hours")
+
+        expect(s.requests).toHaveLength(2)
+        expect(attempts).toEqual([2, 3])
+        const events = yield* recordedEventTypes(sessionID)
+        expect(events.filter((type) => type === "session.retry.scheduled.1")).toHaveLength(1)
+        expect(events.filter((type) => type === "session.step.failed.1")).toHaveLength(1)
+      },
+    )
+  }
 
   scenario("waits for the five-hour quota reset and continues without an early model request", function* (s) {
+    yield* s.configTest.setEntries([
+      new Document({
+        type: "document",
+        info: new Info({ retry: new ConfigRetry.Info({ max_delay: 1 }) }),
+      }),
+    ])
+    const hooks = yield* PluginHooks.Service
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.sync(() => {
+        event.decision = { retry: true, delay: 0 }
+      }),
+    )
     const now = yield* Clock.currentTimeMillis
     const failure = RequestExecutor.httpFailure({
       message: "Go usage limit exceeded",
@@ -7156,7 +7297,45 @@ describe("SessionRunnerLLM", () => {
     ])
   })
 
-  scenario("records OpenCode Console's weekly Go usage limit as a typed failure without retrying", function* (s) {
+  scenario("keeps retrying ordinary quota failures beyond the old allowance despite a hook veto", function* (s) {
+    const hooks = yield* PluginHooks.Service
+    const attempts: number[] = []
+    yield* hooks.register("session", "retry", (event) =>
+      Effect.sync(() => {
+        attempts.push(event.attempt)
+        event.decision = { retry: false }
+      }),
+    )
+    yield* s.admit("Continue when quota recovers")
+    yield* s.llm.push(
+      ...Array.from({ length: 12 }, () => Stream.fail(quotaExceeded())),
+      TestLLM.text("Quota recovered", "quota-recovery-success"),
+    )
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    const identities: SessionMessage.ID[] = []
+    for (let index = 0; index < 12; index++) {
+      identities.push(yield* Queue.take(scheduled))
+      yield* TestClock.adjust("30 seconds")
+    }
+    yield* Fiber.join(run)
+
+    expect(s.requests).toHaveLength(13)
+    expect(
+      s.requests.every((request) => JSON.stringify(request.messages) === JSON.stringify(s.requests[0]?.messages)),
+    ).toBe(true)
+    expect(new Set(identities).size).toBe(1)
+    expect(attempts).toEqual(Array.from({ length: 12 }, (_, index) => index + 2))
+    const events = yield* recordedEventTypes(sessionID)
+    expect(events.filter((type) => type === "session.retry.scheduled.1")).toHaveLength(12)
+    expect(events).not.toContain("session.step.failed.1")
+    expect(yield* s.context).toMatchObject([
+      Expected.user("Continue when quota recovers"),
+      Expected.assistant({ finish: "stop" }, [Expected.text("Quota recovered")]),
+    ])
+  })
+
+  scenario("retries OpenCode Console's weekly Go usage limit while preserving its typed error", function* (s) {
     // The exact refusal Console sends a Go subscriber at a limit.
     const body = JSON.stringify({
       type: "error",
@@ -7170,17 +7349,29 @@ describe("SessionRunnerLLM", () => {
       responseHeaders: { "retry-after": "3600" },
       responseBody: body,
     })
-    yield* s.llm.push(Stream.fail(failure))
-
-    expect(yield* s.runPrompt("Hit the Go limit").pipe(Effect.flip)).toBe(failure)
+    yield* s.admit("Hit the Go limit")
+    yield* s.llm.push(Stream.fail(failure), TestLLM.text("Weekly quota recovered", "weekly-quota-recovery"))
+    const scheduled = yield* subscribeRetries(s)
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* Queue.take(scheduled)
+    yield* TestClock.adjust("299999 millis")
     expect(s.requests).toHaveLength(1)
-    expect(yield* recordedEventTypes(sessionID)).not.toContain("session.retry.scheduled.1")
-    const assistant = requireAssistant(yield* s.context)
-    expect(yield* recordedStepSettlementEvents(sessionID, assistant.id)).toMatchObject([
-      { type: "session.step.started.1" },
+    yield* TestClock.adjust("1 millis")
+    yield* Fiber.join(run)
+
+    expect(s.requests).toHaveLength(2)
+    expect(yield* recordedEventTypes(sessionID)).not.toContain("session.step.failed.1")
+    const retries = yield* s.db
+      .select({ data: EventTable.data })
+      .from(EventTable)
+      .where(eq(EventTable.type, "session.retry.scheduled.1"))
+      .all()
+      .pipe(Effect.orDie)
+    expect(retries).toMatchObject([
       {
-        type: "session.step.failed.1",
         data: {
+          attempt: 2,
+          at: 300_000,
           error: {
             type: "provider.go-limit",
             message:
@@ -7191,6 +7382,10 @@ describe("SessionRunnerLLM", () => {
           },
         },
       },
+    ])
+    expect(yield* s.context).toMatchObject([
+      Expected.user("Hit the Go limit"),
+      Expected.assistant({ finish: "stop" }, [Expected.text("Weekly quota recovered")]),
     ])
   })
 

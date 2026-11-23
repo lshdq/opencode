@@ -82,7 +82,7 @@ describe("toSessionError", () => {
       error: { type: "FreeUsageLimitError", message: "Rate limit exceeded. Please try again later." },
     }
     const free = fail("https://opencode.ai/inference/openai/v1/chat/completions", freeBody, { "retry-after": "3600" })
-    expect(SessionRunnerRetry.isRetryable(free)).toBe(false)
+    expect(SessionRunnerRetry.isRetryable(free)).toBe(true)
     expect(toSessionError(free)).toEqual({
       type: "provider.free-limit",
       message: "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.",
@@ -124,6 +124,7 @@ describe("toSessionError", () => {
         error: { type: "CreditLimitExceeded", message: "Credit limit exceeded." },
       }),
     })
+    expect(SessionRunnerRetry.isRetryable(credit)).toBe(true)
     expect(toSessionError(credit)).toMatchObject({ type: "provider.quota" })
 
     const other = fail(
@@ -149,7 +150,7 @@ describe("toSessionError", () => {
       metadata: { coverage: "models", resetsAt: "2026-11-01T00:00:00.000Z" },
     }
     const model = refuse(modelBody)
-    expect(SessionRunnerRetry.isRetryable(model)).toBe(false)
+    expect(SessionRunnerRetry.isRetryable(model)).toBe(true)
     expect(toSessionError(model)).toEqual({
       type: "provider.model-budget-limit",
       message: "You've reached the spend limit for this model. Switch models to keep going.",
@@ -173,7 +174,7 @@ describe("toSessionError", () => {
         ],
       },
     })
-    expect(SessionRunnerRetry.isRetryable(all)).toBe(false)
+    expect(SessionRunnerRetry.isRetryable(all)).toBe(true)
     expect(toSessionError(all)).toMatchObject({
       type: "provider.budget-limit",
       message: "Workspace usage limit reached. Model use is paused until the limit resets.",
@@ -320,15 +321,15 @@ describe("toSessionError", () => {
     })
   })
 
-  test("retries transient failures but terminates quota without a known five-hour reset", () => {
+  test("retries transient and quota failures but terminates permanent failures", () => {
     const eligible = [
       llm(new RateLimitError({ message: "rate" })),
+      llm(new QuotaExceededError({ message: "quota" })),
       llm(new ProviderInternalError({ message: "internal" })),
       llm(new TransportError({ message: "transport", transport: "http", operation: "request" })),
       llm(new UnknownProviderError({ message: "unknown" })),
     ]
     const ineligible = [
-      llm(new QuotaExceededError({ message: "quota" })),
       llm(new AuthenticationError({ message: "auth" })),
       llm(new ContentPolicyError({ message: "blocked" })),
       llm(new InvalidProviderOutputError({ message: "output" })),
@@ -336,8 +337,8 @@ describe("toSessionError", () => {
       llm(new UnsupportedOperationError({ message: "unsupported", operation: "compact" })),
     ]
 
-    expect(eligible.map(SessionRunnerRetry.isRetryable)).toEqual([true, true, true, true])
-    expect(ineligible.map(SessionRunnerRetry.isRetryable)).toEqual([false, false, false, false, false, false])
+    expect(eligible.map(SessionRunnerRetry.isRetryable)).toEqual([true, true, true, true, true])
+    expect(ineligible.map(SessionRunnerRetry.isRetryable)).toEqual([false, false, false, false, false])
   })
 
   test("retries accepted transport reads but not accepted writes or rejected requests", () => {

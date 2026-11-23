@@ -29,8 +29,7 @@ function quotaReset(error: AIError) {
   if (delay !== undefined && Number.isFinite(delay) && delay > 0) return { delay }
 }
 
-export const isRetryable = (error: AIError) =>
-  error.reason._tag === "QuotaExceeded" ? quotaReset(error) !== undefined : error.isRetryable
+export const isRetryable = (error: AIError) => error.isRetryable
 
 interface Input {
   readonly cause: AIError
@@ -110,24 +109,23 @@ export const policy = (sessionID: SessionSchema.ID, getMaxDelay: MaxDelay = defa
             ? configuredMaxDelay
             : DEFAULT_RETRY_DELAY_MAX
         const now = yield* Clock.currentTimeMillis
-        if (input.cause.reason._tag === "QuotaExceeded") {
+        if (input.retry && input.cause.reason._tag === "QuotaExceeded") {
           const reset = quotaReset(input.cause)
           const at = reset?.at ?? (reset?.delay === undefined ? undefined : now + reset.delay)
-          // Only the explicit five-hour window is recoverable, and only until a credible reset.
-          // Other quotas must not be promoted by a generic provider retry hook.
-          if (at === undefined || !Number.isFinite(at) || at <= now || at - now > Duration.toMillis("5 hours"))
-            return { retry: false as const }
-          attempt++
-          yield* input.hook({
-            sessionID,
-            agent: input.agent,
-            model: input.model,
-            error: input.error,
-            attempt,
-            decision: { retry: true, delay: at - now },
-          })
-          // Hooks and normal retry caps must not schedule another request before the reset.
-          return { retry: true as const, attempt, delay: Math.max(0, at - (yield* Clock.currentTimeMillis)) }
+          // A credible five-hour reset takes precedence; other quotas use ordinary backoff.
+          if (at !== undefined && Number.isFinite(at) && at > now && at - now <= Duration.toMillis("5 hours")) {
+            attempt++
+            yield* input.hook({
+              sessionID,
+              agent: input.agent,
+              model: input.model,
+              error: input.error,
+              attempt,
+              decision: { retry: true, delay: at - now },
+            })
+            // Hooks and normal retry caps must not schedule another request before the reset.
+            return { retry: true as const, attempt, delay: Math.max(0, at - (yield* Clock.currentTimeMillis)) }
+          }
         }
         const next = yield* step(now, input).pipe(Pull.catchDone(() => Effect.succeed(undefined)))
         if (!next) return { retry: false as const }

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   AIError,
   AuthenticationError,
+  HttpContext,
   ProviderInternalError,
   QuotaExceededError,
   RateLimitError,
@@ -72,57 +73,198 @@ describe("SessionRunnerRetry.policy", () => {
     }),
   )
 
-  it.effect("terminates ordinary quota failures instead of promoting them through hooks", () =>
+  it.effect("keeps retrying ordinary quota failures without an attempt limit despite a hook veto", () =>
     Effect.gen(function* () {
       const quota = new AIError({ reason: new QuotaExceededError({ message: "quota" }) })
-      expect(SessionRunnerRetry.isRetryable(quota)).toBe(false)
-      expect(yield* decisions(quota, 12)).toEqual(Array(12).fill(false))
-      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_terminal"))
-      expect(yield* policy({ ...input(quota), hook: (event) => Effect.sync(() => { event.decision = { retry: true, delay: 0 } }) })).toEqual({ retry: false })
+      expect(SessionRunnerRetry.isRetryable(quota)).toBe(true)
+      expect(yield* decisions(quota, 12)).toEqual(Array(12).fill(true))
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_retry"))
+      for (let index = 0; index < 12; index++) {
+        const result = yield* policy({
+          ...input(quota),
+          hook: (event) =>
+            Effect.sync(() => {
+              event.decision = { retry: false }
+            }),
+        })
+        if (!result.retry) throw new Error("expected quota retry")
+        expect(result.attempt).toBe(index + 2)
+        expect(Number.isFinite(result.delay)).toBe(true)
+        expect(result.delay).toBeGreaterThanOrEqual(1_000)
+        expect(result.delay).toBeLessThanOrEqual(30_000)
+        if (index < 4) {
+          expect(result.delay).toBeGreaterThanOrEqual(2_000 * 2 ** index * 0.8)
+          expect(result.delay).toBeLessThanOrEqual(2_000 * 2 ** index * 1.2)
+        }
+        if (index >= 5) expect(result.delay).toBe(30_000)
+      }
     }),
   )
 
   it.effect("waits for an explicit five-hour quota reset beyond normal retry caps", () =>
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis
-      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_reset"), () => Effect.succeed(1_000))
-      const cause = new AIError({ reason: new QuotaExceededError({
-        message: "Go usage limit exceeded",
-        retryAfterMs: 120_000,
-        body: JSON.stringify({ error: { type: "GoUsageLimitError" }, metadata: { limitName: "5 hour", resetsAt: new Date(now + 7_200_000).toISOString() } }),
-      }) })
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_reset"), () =>
+        Effect.succeed(1_000),
+      )
+      const cause = new AIError({
+        reason: new QuotaExceededError({
+          message: "Go usage limit exceeded",
+          retryAfterMs: 120_000,
+          body: JSON.stringify({
+            error: { type: "GoUsageLimitError" },
+            metadata: { limitName: "5 hour", resetsAt: new Date(now + 7_200_000).toISOString() },
+          }),
+        }),
+      })
       expect(SessionRunnerRetry.isRetryable(cause)).toBe(true)
-      expect(yield* policy({ ...input(cause), hook: (event) => Effect.sync(() => { event.decision = { retry: true, delay: 0 } }) })).toMatchObject({ retry: true, delay: 7_200_000 })
+      expect(
+        yield* policy({
+          ...input(cause),
+          hook: (event) =>
+            Effect.sync(() => {
+              event.decision = { retry: true, delay: 0 }
+            }),
+        }),
+      ).toMatchObject({ retry: true, delay: 7_200_000 })
+      expect(
+        yield* policy({
+          ...input(cause),
+          hook: (event) =>
+            Effect.sync(() => {
+              event.decision = { retry: false }
+            }),
+        }),
+      ).toMatchObject({ retry: true, delay: 7_200_000 })
     }),
   )
 
-  it.effect("uses retry-after only for an explicitly identified five-hour window", () =>
+  it.effect("uses an uncapped retry-after for an explicitly identified five-hour window", () =>
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_retry_after"))
-      const cause = new AIError({ reason: new QuotaExceededError({
-        message: "Go usage limit exceeded",
-        retryAfterMs: 3_600_000,
-        body: JSON.stringify({ error: { type: "GoUsageLimitError" }, metadata: { limitName: "5 hour" } }),
-      }) })
+      const cause = new AIError({
+        reason: new QuotaExceededError({
+          message: "Go usage limit exceeded",
+          retryAfterMs: 3_600_000,
+          body: JSON.stringify({ error: { type: "GoUsageLimitError" }, metadata: { limitName: "5 hour" } }),
+        }),
+      })
       expect(yield* policy(input(cause))).toMatchObject({ retry: true, delay: 3_600_000 })
     }),
   )
 
-  it.effect("terminates weekly, unknown, missing, invalid, past, and excessive quota resets", () =>
+  it.effect(
+    "falls back to ordinary backoff for non-five-hour, missing, invalid, past, and excessive quota resets",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis
+        for (const body of [
+          undefined,
+          "invalid json",
+          "{}",
+          JSON.stringify({ error: { type: "GoUsageLimitError" } }),
+          JSON.stringify({
+            error: { type: "OtherLimitError" },
+            metadata: { limitName: "5 hour", resetsAt: new Date(now + 1_000).toISOString() },
+          }),
+          ...[
+            { limitName: "weekly", resetsAt: new Date(now + 1_000).toISOString() },
+            { limitName: "monthly", resetsAt: new Date(now + 1_000).toISOString() },
+            { limitName: "unknown", resetsAt: new Date(now + 1_000).toISOString() },
+            { limitName: "5 hour" },
+            { limitName: "5 hour", resetsAt: "invalid" },
+            { limitName: "5 hour", resetsAt: new Date(now).toISOString() },
+            { limitName: "5 hour", resetsAt: new Date(now - 1_000).toISOString() },
+            { limitName: "5 hour", resetsAt: new Date(now + 21_600_000).toISOString() },
+          ].map((metadata) => JSON.stringify({ error: { type: "GoUsageLimitError" }, metadata })),
+        ]) {
+          const cause = new AIError({ reason: new QuotaExceededError({ message: "limit", body }) })
+          const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_invalid"), () =>
+            Effect.succeed(1_000),
+          )
+          expect(yield* policy(input(cause))).toEqual({ retry: true, attempt: 2, delay: 1_000 })
+        }
+      }),
+  )
+
+  it.effect("honors quota retry-after floors and caps while reading local cap updates", () =>
+    Effect.gen(function* () {
+      const cap = yield* Ref.make(1_000)
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_caps"), () => Ref.get(cap))
+      const quota = (retryAfterMs?: number) =>
+        new AIError({ reason: new QuotaExceededError({ message: "quota", retryAfterMs }) })
+      expect(yield* policy(input(quota()))).toMatchObject({ retry: true, delay: 1_000 })
+      yield* Ref.set(cap, 0)
+      expect(yield* policy(input(quota()))).toMatchObject({ retry: true, delay: 0 })
+      yield* Ref.set(cap, 1_000)
+      for (const [retryAfterMs, delay] of [
+        [10_000, 10_000],
+        [3_600_000, 300_000],
+      ]) {
+        expect(
+          yield* policy({
+            ...input(quota(retryAfterMs)),
+            hook: (event) =>
+              Effect.sync(() => {
+                event.decision = { retry: true, delay: 0 }
+              }),
+          }),
+        ).toMatchObject({ retry: true, delay })
+      }
+      for (const [retryAfterMs, delay] of [
+        [0, 0],
+        [18_000_001, 300_000],
+      ]) {
+        const cause = new AIError({
+          reason: new QuotaExceededError({
+            message: "Go usage limit exceeded",
+            retryAfterMs,
+            body: JSON.stringify({ error: { type: "GoUsageLimitError" }, metadata: { limitName: "5 hour" } }),
+          }),
+        })
+        expect(
+          yield* policy({
+            ...input(cause),
+            hook: (event) =>
+              Effect.sync(() => {
+                event.decision = { retry: true, delay: 0 }
+              }),
+          }),
+        ).toMatchObject({ retry: true, delay })
+      }
+    }),
+  )
+
+  it.effect("does not bypass provider retry prohibition for ordinary or five-hour quotas", () =>
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis
-      for (const metadata of [
-        { limitName: "weekly", resetsAt: new Date(now + 1_000).toISOString() },
-        { limitName: "monthly", resetsAt: new Date(now + 1_000).toISOString() },
-        { limitName: "unknown", resetsAt: new Date(now + 1_000).toISOString() },
-        { limitName: "5 hour" },
-        { limitName: "5 hour", resetsAt: "invalid" },
-        { limitName: "5 hour", resetsAt: new Date(now - 1_000).toISOString() },
-        { limitName: "5 hour", resetsAt: new Date(now + 21_600_000).toISOString() },
+      for (const body of [
+        undefined,
+        JSON.stringify({
+          error: { type: "GoUsageLimitError" },
+          metadata: { limitName: "5 hour", resetsAt: new Date(now + 3_600_000).toISOString() },
+        }),
       ]) {
-        const cause = new AIError({ reason: new QuotaExceededError({ message: "limit", body: JSON.stringify({ error: { type: "GoUsageLimitError" }, metadata }) }) })
-        const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_invalid"))
-        expect(yield* policy(input(cause))).toEqual({ retry: false })
+        const cause = new AIError({
+          reason: new QuotaExceededError({
+            message: "do not retry quota",
+            body,
+            http: new HttpContext({ url: "https://example.test", status: 429, headers: { "x-should-retry": "false" } }),
+          }),
+        })
+        expect(SessionRunnerRetry.isRetryable(cause)).toBe(false)
+        expect(yield* decisions(cause, 12)).toEqual(Array(12).fill(false))
+        const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_prohibited"))
+        const recover = {
+          ...input(cause),
+          hook: (event: PluginHooks.Domains["session"]["retry"]) =>
+            Effect.sync(() => {
+              event.decision = { retry: true, delay: 0 }
+            }),
+        }
+        // Preserve the generic hook's single recovery allowance, never an unlimited quota retry.
+        expect(yield* policy(recover)).toMatchObject({ retry: true, delay: 1_000 })
+        expect(yield* policy(recover)).toEqual({ retry: false })
       }
     }),
   )
