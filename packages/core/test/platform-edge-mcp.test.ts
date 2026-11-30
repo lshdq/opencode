@@ -3,6 +3,7 @@ import path from "node:path"
 import { Deferred, Effect, Exit, Fiber, Layer, Sink, Stream } from "effect"
 import { McpStdio } from "@opencode/core/mcp/stdio"
 import { Environment } from "@opencode/core/environment/index"
+import { Workspace } from "@opencode/core/workspace"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { ExitCode, makeHandle, ProcessId } from "effect/process/ChildProcessSpawner"
 import { hostEnvironmentLayer } from "./fixture/environment"
@@ -100,10 +101,11 @@ testEffect(Layer.empty).live(
   "MCP sends the original command and configured env to a remote execution plane",
   Effect.gen(function* () {
     const commands: ChildProcess.StandardCommand[] = []
+    const workspace = Environment.workspace(Workspace.ID.make("wrk_platform_edge"), Environment.makeMemoryDriver())
     const environment = Layer.succeed(
       Environment.Service,
       Environment.Service.of({
-        files: Environment.makeFiles(Environment.makeMemoryDriver()),
+        ...workspace,
         spawner: ChildProcessSpawner.make((command) => {
           if (!ChildProcess.isStandardCommand(command)) return Effect.die("Unexpected pipeline")
           commands.push(command)

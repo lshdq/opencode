@@ -47,10 +47,11 @@ type Waiter = {
 export type AcpProcess = {
   readonly pid: number
   readonly exited: Promise<number>
-  readonly request: <T>(method: string, params?: unknown) => Promise<JsonRpcResponse<T>>
+  readonly request: <T>(method: string, params?: unknown, timeoutMs?: number) => Promise<JsonRpcResponse<T>>
   readonly send: <T>(
     method: string,
     params?: unknown,
+    timeoutMs?: number,
   ) => { readonly id: number; readonly response: Promise<JsonRpcResponse<T>> }
   readonly notify: (method: string, params: unknown) => Promise<void>
   readonly waitForNotification: <T>(
@@ -125,6 +126,8 @@ export async function createAcpFixture(
           OPENCODE_CONFIG_CONTENT: undefined,
           OPENCODE_DISABLE_AUTOUPDATE: "true",
           OPENCODE_MODELS_PATH: models,
+          // The scripted model calls read and shell directly, which full_codemode moves inside execute.
+          OPENCODE_FLAGS: "-full_codemode",
           ...extraEnv,
         }),
       })
@@ -159,12 +162,19 @@ async function removeRoot(root: string, deadline = Date.now() + 15_000): Promise
 }
 
 export function initialize(acp: AcpProcess) {
+  // A cold agent starts its own server and loads its plugins before it can answer; on the merge lane's loaded box
+  // that has taken over 20 s (both sides failed their first request in suites-20261118-210025). The suites' own
+  // budget is 60 s, so the first request waits most of it rather than failing while the agent is still starting.
   return acp
-    .request<InitializeResponse>("initialize", {
-      protocolVersion: 1,
-      clientCapabilities: { _meta: { "terminal-auth": true } },
-      clientInfo: { name: "opencode-local-acp", version: "0.1.0" },
-    })
+    .request<InitializeResponse>(
+      "initialize",
+      {
+        protocolVersion: 1,
+        clientCapabilities: { _meta: { "terminal-auth": true } },
+        clientInfo: { name: "opencode-local-acp", version: "0.1.0" },
+      },
+      50_000,
+    )
     .then(expectOk)
 }
 
@@ -261,7 +271,9 @@ function verifierConfig(llmUrl: string, skills?: string) {
 }
 
 function spawnAcp(input: { readonly env: Record<string, string | undefined> }): AcpProcess {
-  const child = Bun.spawn([process.execPath, "run", "src/index.ts", "acp"], {
+  // OPENCODE_ACP_TEST_BIN runs the suites against another ACP binary, such as the Rust client.
+  const override = process.env.OPENCODE_ACP_TEST_BIN
+  const child = Bun.spawn(override ? [override, "acp"] : [process.execPath, "run", "src/index.ts", "acp"], {
     cwd: path.join(import.meta.dir, "../.."),
     env: input.env,
     stdin: "pipe",
@@ -354,7 +366,7 @@ function spawnAcp(input: { readonly env: Record<string, string | undefined> }): 
     await child.stdin.flush()
   }
 
-  const send = <T>(method: string, params?: unknown) => {
+  const send = <T>(method: string, params?: unknown, timeoutMs = method === "initialize" ? startupTimeout : 20_000) => {
     const id = nextID++
     const request: JsonRpcRequest =
       params === undefined ? { jsonrpc: "2.0", id, method } : { jsonrpc: "2.0", id, method, params }
@@ -363,7 +375,7 @@ function spawnAcp(input: { readonly env: Record<string, string | undefined> }): 
       // Keep ordinary RPC and EOF budgets unchanged after startup.
       const response = await take(
         (message) => isResponse(message) && message.id === id,
-        method === "initialize" ? startupTimeout : 20_000,
+        timeoutMs,
         `${method} response`,
       )
       if (!isResponse<T>(response)) throw new Error(`Invalid ACP response: ${JSON.stringify(response)}`)
@@ -375,7 +387,7 @@ function spawnAcp(input: { readonly env: Record<string, string | undefined> }): 
   return {
     pid: child.pid,
     exited: child.exited,
-    request: <T>(method: string, params?: unknown) => send<T>(method, params).response,
+    request: <T>(method: string, params?: unknown, timeoutMs?: number) => send<T>(method, params, timeoutMs).response,
     send,
     notify: (method: string, params: unknown) => write({ jsonrpc: "2.0", method, params }),
     async waitForNotification<T>(method: string, predicate: (params: T) => boolean, timeoutMs = 20_000) {

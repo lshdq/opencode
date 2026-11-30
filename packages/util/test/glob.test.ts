@@ -7,7 +7,9 @@ import { glob } from "glob"
 import { Glob } from "../src/glob.js"
 
 test("checked glob reports swallowed readdir failures without changing missing or empty matches", async () => {
-  const root = await fs.mkdtemp(path.join(process.platform === "win32" ? "D:\\temp\\systemp\\opencode" : tmpdir(), "glob-check-"))
+  const root = await fs.mkdtemp(
+    path.join(process.platform === "win32" ? "D:\\temp\\systemp\\opencode" : tmpdir(), "glob-check-"),
+  )
   const directory = path.join(root, "rules")
   const file = path.join(directory, "rule.md")
   try {
@@ -43,4 +45,13 @@ test("checked glob reports swallowed readdir failures without changing missing o
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
+})
+
+test("a compiled matcher agrees with match", () => {
+  const paths = ["a.ts", "src/b.ts", ".hidden/c.ts", "src/.d.ts", "e.js", "#notes", "src/nested/f.tsx"]
+  for (const pattern of ["**/*.ts", "*.{ts,js}", "src/**", ".*/*", "#notes", "**/*.ts?(x)", "!(*.ts)"])
+    for (const dot of [undefined, true, false]) {
+      const matches = Glob.matcher(pattern, { dot })
+      expect(paths.map(matches)).toEqual(paths.map((path) => Glob.match(pattern, path, { dot })))
+    }
 })

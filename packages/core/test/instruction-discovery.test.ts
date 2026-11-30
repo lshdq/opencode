@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Context, Deferred, Effect, Fiber, Layer, Logger, PlatformError, PubSub, Stream } from "effect"
+import { HttpClient, HttpClientResponse } from "effect/http"
 import fs from "fs/promises"
 import { readdir } from "node:fs"
 import path from "path"
@@ -8,6 +9,9 @@ import { Bus } from "@opencode/core/bus"
 import { ConfigInstructionPlugin } from "@opencode/core/config/plugin/instruction"
 import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
+import { Environment } from "@opencode/core/environment/index"
+import { SessionInstructions } from "@opencode/core/session/instructions"
+import { Workspace } from "@opencode/core/workspace"
 import { Document, Info } from "@opencode/schema/config"
 import { Event } from "@opencode/schema/event"
 import { Watcher } from "@opencode/core/filesystem/watcher"
@@ -44,14 +48,28 @@ const instructionLayer = (input: {
   watcherLayer?: Layer.Layer<Watcher.Service | Watcher.Test>
   project?: boolean
   configEntries?: Document[]
+  fsLayer?: Layer.Layer<FSUtil.Service>
+  environmentLayer?: Layer.Layer<Environment.Service>
+  instructions?: string[]
+  http?: HttpClient.HttpClient
+  global?: boolean
   claude?: boolean
 }) => {
   const watcher = input.watcherLayer ?? Watcher.testLayer
+  const config = Config.testLayer(
+    input.configEntries ??
+      (input.instructions
+        ? [new Document({ type: "document", info: new Info({ instructions: input.instructions }) })]
+        : []),
+  )
+  const filesystem = input.filesystemLayer ?? input.fsLayer
   return Layer.mergeAll(
     AppNodeBuilder.build(
       LayerNode.group([
         InstructionDiscovery.node,
         Bus.node,
+        Config.node,
+        Environment.node,
         FSUtil.node,
         Global.node,
         Location.node,
@@ -59,9 +77,11 @@ const instructionLayer = (input: {
         httpClient,
       ]),
       [
+        Config.node.replace(config),
         InstructionDiscovery.node.replace(
           InstructionDiscovery.configured({
             project: input.project,
+            global: input.global,
             claude: input.claude,
           }),
         ),
@@ -75,11 +95,13 @@ const instructionLayer = (input: {
         ),
         Location.node.replace(input.locationServiceLayer),
         Watcher.node.replace(watcher),
-        ...(input.filesystemLayer ? [FSUtil.node.replace(input.filesystemLayer)] : []),
+        ...(input.environmentLayer ? [Environment.node.replace(input.environmentLayer)] : []),
+        ...(filesystem ? [FSUtil.node.replace(filesystem)] : []),
       ],
     ),
     watcher,
-    Config.testLayer(input.configEntries),
+    config,
+    ...(input.http ? [Layer.succeed(HttpClient.HttpClient, input.http)] : []),
   )
 }
 
@@ -91,15 +113,18 @@ const start = Effect.fnUntraced(function* () {
 const file = (path: string, content: string) =>
   new InstructionDiscovery.File({ path: AbsolutePath.make(path), content })
 
-const readFailure = (tag: "NotFound" | "Unknown", code: string, file: string) =>
-  PlatformError.systemError({
-    _tag: tag,
-    module: "FileSystem",
-    method: "readFile",
-    pathOrDescriptor: file,
-    cause: Object.assign(new Error(code), { code }),
-  })
+const respond = (handler: (url: string) => Response) =>
+  HttpClient.make((request) => Effect.succeed(HttpClientResponse.fromWeb(request, handler(request.url))))
 
+const bytes = (value: string) => new TextEncoder().encode(value)
+
+const memoryLocalEnvironment = (readOverride?: Environment.Files["read"]) => {
+  const memory = Environment.make(Environment.localID, Environment.makeMemoryDriver(), { local: true, path })
+  return Layer.succeed(
+    Environment.Service,
+    Environment.Service.of(readOverride ? { ...memory, files: { ...memory.files, read: readOverride } } : memory),
+  )
+}
 
 function emitAndWait(update: Watcher.Update) {
   return Effect.gen(function* () {
@@ -216,9 +241,15 @@ describe("ConfigInstructionPlugin.Plugin", () => {
         const agent = path.join(project, "AGENTS.md")
         return Effect.gen(function* () {
           yield* Effect.promise(async () => {
-            await Promise.all([near, far, absolute, homeFile, agent, nestedHomeFile].map((file) => fs.mkdir(path.dirname(file), { recursive: true })))
             await Promise.all(
-              [near, far, absolute, homeFile, agent, nestedHomeFile].map((file, index) => fs.writeFile(file, `rule ${index}`)),
+              [near, far, absolute, homeFile, agent, nestedHomeFile].map((file) =>
+                fs.mkdir(path.dirname(file), { recursive: true }),
+              ),
+            )
+            await Promise.all(
+              [near, far, absolute, homeFile, agent, nestedHomeFile].map((file, index) =>
+                fs.writeFile(file, `rule ${index}`),
+              ),
             )
           })
           const discovery = yield* start()
@@ -245,14 +276,23 @@ describe("ConfigInstructionPlugin.Plugin", () => {
                 new Document({
                   type: "document",
                   info: new Info({
-                    instructions: [".opencode/AGENTS.md", path.join(tmp.path, "extra", "*.md"), "~/home.md", agent, "~/notes/**/*.md"],
+                    instructions: [
+                      ".opencode/AGENTS.md",
+                      path.join(tmp.path, "extra", "*.md"),
+                      "~/home.md",
+                      agent,
+                      "~/notes/**/*.md",
+                    ],
                   }),
                 }),
               ],
               locationServiceLayer: Layer.succeed(
                 Location.Service,
                 Location.Service.of(
-                  location({ directory: AbsolutePath.make(directory) }, { projectDirectory: AbsolutePath.make(project) }),
+                  location(
+                    { directory: AbsolutePath.make(directory) },
+                    { projectDirectory: AbsolutePath.make(project) },
+                  ),
                 ),
               ),
             }),
@@ -268,7 +308,8 @@ describe("ConfigInstructionPlugin.Plugin", () => {
         const response = { value: "original", fail: false }
         const server = Bun.serve({
           port: 0,
-          fetch: () => new Response(response.fail ? "unavailable" : response.value, { status: response.fail ? 503 : 200 }),
+          fetch: () =>
+            new Response(response.fail ? "unavailable" : response.value, { status: response.fail ? 503 : 200 }),
         })
         return { response, server }
       }),
@@ -307,109 +348,115 @@ describe("ConfigInstructionPlugin.Plugin", () => {
     ),
   )
 
-  it.live("uses the full signed URL for requests but never exposes credentials in source state or rendered changes", () =>
-    Effect.acquireRelease(
-      Effect.sync(() => {
-        const requests: string[] = []
-        const response = { value: "original", fail: false }
-        const server = Bun.serve({
-          port: 0,
-          fetch: (request) => {
-            requests.push(request.url)
-            return new Response(response.value, { status: response.fail ? 503 : 200 })
-          },
-        })
-        return { requests, response, server }
-      }),
-      ({ server }) => Effect.promise(() => server.stop()),
-    ).pipe(
-      Effect.flatMap(({ requests, response, server }) => {
-        const token = "private-token-9876"
-        const fragment = "private-fragment-4321"
-        const url = `http://127.0.0.1:${server.port}/rules?token=${token}#${fragment}`
-        const other = `http://127.0.0.1:${server.port}/rules?token=another-private-token#other-private-fragment`
-        const visible = `http://127.0.0.1:${server.port}/rules`
-        const logs: string[] = []
-        return Effect.gen(function* () {
-          const discovery = yield* start()
-          const initial = yield* readInitial(yield* discovery.load())
-          // HTTP never transmits fragments; the distinct full configured URLs still identify separate sources.
-          expect(requests).toContain(url.split("#")[0])
-          expect(requests).toContain(other.split("#")[0])
-          expect(initial.values["core/instructions"]).toHaveLength(2)
-          expect(initial.text).toBe(`Instructions from: ${visible}\noriginal\n\nInstructions from: ${visible}\noriginal`)
-          expect(JSON.stringify(initial)).not.toContain("token")
-          expect(JSON.stringify(initial)).not.toContain("fragment")
-          expect(JSON.stringify(yield* discovery.list())).not.toContain("token")
-          const sources = yield* discovery.list()
-          if (!Array.isArray(sources)) throw new Error("Signed URL sources unexpectedly unavailable")
-          expect(new Set(sources.map((item) => item.path)).size).toBe(2)
-          expect(sources.every((item) => item.path.startsWith("instruction-url:sha256:"))).toBe(true)
+  it.live(
+    "uses the full signed URL for requests but never exposes credentials in source state or rendered changes",
+    () =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          const requests: string[] = []
+          const response = { value: "original", fail: false }
+          const server = Bun.serve({
+            port: 0,
+            fetch: (request) => {
+              requests.push(request.url)
+              return new Response(response.value, { status: response.fail ? 503 : 200 })
+            },
+          })
+          return { requests, response, server }
+        }),
+        ({ server }) => Effect.promise(() => server.stop()),
+      ).pipe(
+        Effect.flatMap(({ requests, response, server }) => {
+          const token = "private-token-9876"
+          const fragment = "private-fragment-4321"
+          const url = `http://127.0.0.1:${server.port}/rules?token=${token}#${fragment}`
+          const other = `http://127.0.0.1:${server.port}/rules?token=another-private-token#other-private-fragment`
+          const visible = `http://127.0.0.1:${server.port}/rules`
+          const logs: string[] = []
+          return Effect.gen(function* () {
+            const discovery = yield* start()
+            const initial = yield* readInitial(yield* discovery.load())
+            // HTTP never transmits fragments; the distinct full configured URLs still identify separate sources.
+            expect(requests).toContain(url.split("#")[0])
+            expect(requests).toContain(other.split("#")[0])
+            expect(initial.values["core/instructions"]).toHaveLength(2)
+            expect(initial.text).toBe(
+              `Instructions from: ${visible}\noriginal\n\nInstructions from: ${visible}\noriginal`,
+            )
+            expect(JSON.stringify(initial)).not.toContain("token")
+            expect(JSON.stringify(initial)).not.toContain("fragment")
+            expect(JSON.stringify(yield* discovery.list())).not.toContain("token")
+            const sources = yield* discovery.list()
+            if (!Array.isArray(sources)) throw new Error("Signed URL sources unexpectedly unavailable")
+            expect(new Set(sources.map((item) => item.path)).size).toBe(2)
+            expect(sources.every((item) => item.path.startsWith("instruction-url:sha256:"))).toBe(true)
 
-          response.value = "updated"
-          const changed = yield* readUpdate(yield* discovery.load(), initial)
-          expect(changed.text).toContain(`Instructions from: ${visible}\nupdated`)
-          expect(JSON.stringify(changed)).not.toContain("token")
-          expect(JSON.stringify(changed)).not.toContain("fragment")
+            response.value = "updated"
+            const changed = yield* readUpdate(yield* discovery.load(), initial)
+            expect(changed.text).toContain(`Instructions from: ${visible}\nupdated`)
+            expect(JSON.stringify(changed)).not.toContain("token")
+            expect(JSON.stringify(changed)).not.toContain("fragment")
 
-          response.value = ["before", ...Array.from({ length: 20 }, (_, index) => `keep ${index}`)].join("\n")
-          const longBase = yield* readInitial(yield* discovery.load())
-          response.value = response.value.replace("before", "after")
-          const diff = yield* readUpdate(yield* discovery.load(), longBase)
-          expect(diff.text).toContain(`${visible} changed. Here's the diff:`)
-          for (const secret of ["token", "fragment", "private"]) expect(JSON.stringify(diff)).not.toContain(secret)
+            response.value = ["before", ...Array.from({ length: 20 }, (_, index) => `keep ${index}`)].join("\n")
+            const longBase = yield* readInitial(yield* discovery.load())
+            response.value = response.value.replace("before", "after")
+            const diff = yield* readUpdate(yield* discovery.load(), longBase)
+            expect(diff.text).toContain(`${visible} changed. Here's the diff:`)
+            for (const secret of ["token", "fragment", "private"]) expect(JSON.stringify(diff)).not.toContain(secret)
 
-          const config = yield* Config.Test
-          yield* config.setEntries([new Document({ type: "document", info: new Info({ instructions: [url] }) })])
-          const removed = yield* readUpdate(yield* discovery.load(), initial)
-          expect(removed.text).toContain(`The instructions from ${visible} no longer apply.`)
-          expect(JSON.stringify(removed)).not.toContain("token")
-          expect(JSON.stringify(removed)).not.toContain("fragment")
+            const config = yield* Config.Test
+            yield* config.setEntries([new Document({ type: "document", info: new Info({ instructions: [url] }) })])
+            const removed = yield* readUpdate(yield* discovery.load(), initial)
+            expect(removed.text).toContain(`The instructions from ${visible} no longer apply.`)
+            expect(JSON.stringify(removed)).not.toContain("token")
+            expect(JSON.stringify(removed)).not.toContain("fragment")
 
-          response.fail = true
-          expect((yield* readUpdate(yield* discovery.load(), state(removed.values))).changed).toBe(false)
-          expect(logs.join("\n")).toContain("failed to fetch configured instructions")
-          expect(logs.join("\n")).not.toContain("token")
-          expect(logs.join("\n")).not.toContain("fragment")
-          expect(logs.join("\n")).not.toContain("private")
-          response.fail = false
-          yield* config.setEntries([
-            new Document({
-              type: "document",
-              info: new Info({ instructions: [`http://alice:supersecret@127.0.0.1:${server.port}/rules?token=${token}#${fragment}`] }),
-            }),
-          ])
-          const userinfo = yield* readUpdate(yield* discovery.load(), state(removed.values))
-          expect(userinfo.changed).toBe(true)
-          expect(userinfo.text).toContain(`Instructions from: ${visible}`)
-          expect(JSON.stringify(userinfo)).not.toContain("alice")
-          expect(JSON.stringify(userinfo)).not.toContain("supersecret")
-          expect(JSON.stringify(userinfo)).not.toContain("token")
-          expect(JSON.stringify(userinfo)).not.toContain("fragment")
-          response.fail = true
-          expect((yield* readUpdate(yield* discovery.load(), state(userinfo.values))).changed).toBe(false)
-          expect(logs.join("\n")).not.toContain("alice")
-          expect(logs.join("\n")).not.toContain("supersecret")
-          expect(logs.join("\n")).not.toContain("fragment")
-          response.fail = false
-          yield* config.setEntries([])
-          expect((yield* readUpdate(yield* discovery.load(), initial)).text).toBe(
-            "Previously loaded instructions no longer apply.",
+            response.fail = true
+            expect((yield* readUpdate(yield* discovery.load(), state(removed.values))).changed).toBe(false)
+            expect(logs.join("\n")).toContain("failed to fetch configured instructions")
+            expect(logs.join("\n")).not.toContain("token")
+            expect(logs.join("\n")).not.toContain("fragment")
+            expect(logs.join("\n")).not.toContain("private")
+            response.fail = false
+            yield* config.setEntries([
+              new Document({
+                type: "document",
+                info: new Info({
+                  instructions: [`http://alice:supersecret@127.0.0.1:${server.port}/rules?token=${token}#${fragment}`],
+                }),
+              }),
+            ])
+            const userinfo = yield* readUpdate(yield* discovery.load(), state(removed.values))
+            expect(userinfo.changed).toBe(true)
+            expect(userinfo.text).toContain(`Instructions from: ${visible}`)
+            expect(JSON.stringify(userinfo)).not.toContain("alice")
+            expect(JSON.stringify(userinfo)).not.toContain("supersecret")
+            expect(JSON.stringify(userinfo)).not.toContain("token")
+            expect(JSON.stringify(userinfo)).not.toContain("fragment")
+            response.fail = true
+            expect((yield* readUpdate(yield* discovery.load(), state(userinfo.values))).changed).toBe(false)
+            expect(logs.join("\n")).not.toContain("alice")
+            expect(logs.join("\n")).not.toContain("supersecret")
+            expect(logs.join("\n")).not.toContain("fragment")
+            response.fail = false
+            yield* config.setEntries([])
+            expect((yield* readUpdate(yield* discovery.load(), initial)).text).toBe(
+              "Previously loaded instructions no longer apply.",
+            )
+          }).pipe(
+            Effect.provide(
+              instructionLayer({
+                configEntries: [new Document({ type: "document", info: new Info({ instructions: [url, other] }) })],
+                locationServiceLayer: Layer.succeed(
+                  Location.Service,
+                  Location.Service.of(location({ directory: AbsolutePath.make("/no-project") })),
+                ),
+              }),
+            ),
+            Effect.provide(Logger.layer([Logger.make((options) => logs.push(Logger.formatSimple.log(options)))])),
           )
-        }).pipe(
-          Effect.provide(
-            instructionLayer({
-              configEntries: [new Document({ type: "document", info: new Info({ instructions: [url, other] }) })],
-              locationServiceLayer: Layer.succeed(
-                Location.Service,
-                Location.Service.of(location({ directory: AbsolutePath.make("/no-project") })),
-              ),
-            }),
-          ),
-          Effect.provide(Logger.layer([Logger.make((options) => logs.push(Logger.formatSimple.log(options)))])),
-        )
-      }),
-    ),
+        }),
+      ),
   )
 
   it.live("loads a URL containing userinfo without sending Basic auth or exposing the initial source", () =>
@@ -434,7 +481,9 @@ describe("ConfigInstructionPlugin.Plugin", () => {
         return Effect.gen(function* () {
           const discovery = yield* start()
           const initial = yield* readInitial(yield* discovery.load())
-          expect(initial.text).toContain(`Instructions from: http://127.0.0.1:${server.port}/rules\nPRIVATE_REMOTE_RULE`)
+          expect(initial.text).toContain(
+            `Instructions from: http://127.0.0.1:${server.port}/rules\nPRIVATE_REMOTE_RULE`,
+          )
           expect(requests).toContain(`http://127.0.0.1:${server.port}/rules?token=fixture-token`)
           expect(authorizations).toEqual(requests.map(() => ""))
           for (const secret of ["fixture-user", "fixture-password", "fixture-token", "fixture-fragment"]) {
@@ -491,7 +540,7 @@ describe("ConfigInstructionPlugin.Plugin", () => {
       expect(update.text).toContain("https://example.com/rules")
       expect(update.text).not.toContain("alice")
       expect(update.text).not.toContain("secret")
-        expect(update.text).not.toContain("token")
+      expect(update.text).not.toContain("token")
       expect(update.text).not.toContain("private-fragment")
     }).pipe(Effect.provide(AppNodeBuilder.build(LayerNode.group([InstructionDiscovery.node, Bus.node])))),
   )
@@ -584,14 +633,14 @@ describe("ConfigInstructionPlugin.Plugin", () => {
           )
 
           yield* Effect.promise(() => fs.writeFile(rule, "re-created"))
-          expect((yield* readInitial(yield* discovery.load())).text).toBe(
-            `Instructions from: ${rule}\nre-created`,
-          )
+          expect((yield* readInitial(yield* discovery.load())).text).toBe(`Instructions from: ${rule}\nre-created`)
         }).pipe(
           Effect.provide(
             instructionLayer({
               config: path.join(tmp.path, "config"),
-              configEntries: [new Document({ type: "document", info: new Info({ instructions: ["instructions.md"] }) })],
+              configEntries: [
+                new Document({ type: "document", info: new Info({ instructions: ["instructions.md"] }) }),
+              ],
               locationServiceLayer: Layer.succeed(
                 Location.Service,
                 Location.Service.of(location({ directory: AbsolutePath.make(tmp.path) })),
@@ -730,101 +779,130 @@ describe("ConfigInstructionPlugin.Plugin", () => {
 
   // TC-004 / DEC-008: A real projected Session row survives plugin teardown.
   // The next plugin's first glob scan fails before it has any in-memory match history.
-  it.live("keeps a durable Session rule across a cold plugin scan failure and only removes it after confirmed deletion", () =>
-    Effect.acquireRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ).pipe(
-      Effect.flatMap((tmp) => {
-        const directory = path.join(tmp.path, "rules")
-        const rule = path.join(directory, "rule.md")
-        const denied = { value: true, calls: 0 }
-        const sessionID = SessionSchema.ID.make("ses_glob_cold_durable")
-        const configEntries = [new Document({ type: "document", info: new Info({ instructions: ["rules/*.md"] }) })]
-        const locationServiceLayer = Layer.succeed(
-          Location.Service,
-          Location.Service.of(location({ directory: AbsolutePath.make(tmp.path) })),
-        )
-        const filesystemLayer = Layer.effect(
-          FSUtil.Service,
-          FSUtil.Service.pipe(
-            Effect.map((fs) =>
-              FSUtil.Service.of({
-                ...fs,
-                scanChecked: (pattern, options) =>
-                  Effect.tryPromise({
-                    try: () =>
-                      Glob.scanChecked(pattern, options, (dir, opts, callback) => {
-                        if (dir === directory && denied.value) {
-                          denied.calls++
-                          callback(Object.assign(new Error("simulated readdir denial"), { code: "EACCES" }))
-                          return
-                        }
-                        readdir(dir, opts, callback)
-                      }),
-                    catch: (cause) => new FSUtil.FileSystemError({ method: "glob", cause }),
-                  }),
-              }),
+  it.live(
+    "keeps a durable Session rule across a cold plugin scan failure and only removes it after confirmed deletion",
+    () =>
+      Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      ).pipe(
+        Effect.flatMap((tmp) => {
+          const directory = path.join(tmp.path, "rules")
+          const rule = path.join(directory, "rule.md")
+          const denied = { value: true, calls: 0 }
+          const sessionID = SessionSchema.ID.make("ses_glob_cold_durable")
+          const configEntries = [new Document({ type: "document", info: new Info({ instructions: ["rules/*.md"] }) })]
+          const locationServiceLayer = Layer.succeed(
+            Location.Service,
+            Location.Service.of(location({ directory: AbsolutePath.make(tmp.path) })),
+          )
+          const filesystemLayer = Layer.effect(
+            FSUtil.Service,
+            FSUtil.Service.pipe(
+              Effect.map((fs) =>
+                FSUtil.Service.of({
+                  ...fs,
+                  scanChecked: (pattern, options) =>
+                    Effect.tryPromise({
+                      try: () =>
+                        Glob.scanChecked(pattern, options, (dir, opts, callback) => {
+                          if (dir === directory && denied.value) {
+                            denied.calls++
+                            callback(Object.assign(new Error("simulated readdir denial"), { code: "EACCES" }))
+                            return
+                          }
+                          readdir(dir, opts, callback)
+                        }),
+                      catch: (cause) => new FSUtil.FileSystemError({ method: "glob", cause }),
+                    }),
+                }),
+              ),
             ),
-          ),
-        ).pipe(Layer.provide(LayerNode.compile(FSUtil.node)))
-        return Effect.gen(function* () {
-          yield* Effect.promise(() => fs.mkdir(directory))
-          yield* Effect.promise(() => fs.writeFile(rule, "durable rule"))
-          const { db } = yield* Database.Service
-          const bus = yield* Bus.Service
-          yield* db.insert(ProjectTable).values({ id: Project.ID.global, worktree: AbsolutePath.make(tmp.path), sandboxes: [] }).onConflictDoNothing().run().pipe(Effect.orDie)
-          yield* db.insert(SessionTable).values({
-            id: sessionID,
-            project_id: Project.ID.global,
-            slug: "glob-cold-durable",
-            directory: tmp.path,
-            title: "Glob cold-start test",
-            version: "test",
-          }).run().pipe(Effect.orDie)
-
-          yield* Effect.scoped(
-            Effect.gen(function* () {
-              const discovery = yield* start()
-              yield* InstructionState.prepare(db, bus, yield* discovery.load(), sessionID)
-            }).pipe(Effect.provide(instructionLayer({ configEntries, locationServiceLayer }))),
-          )
-          const stored = yield* db.select().from(InstructionStateTable).get().pipe(Effect.orDie)
-          expect(stored?.current_values["core/instructions"]).toBeDefined()
-
-          yield* Effect.scoped(
-            Effect.gen(function* () {
-              const discovery = yield* start()
-              expect(denied.calls).toBeGreaterThan(0)
-              const failed = yield* discovery.load()
-              expect(yield* InstructionState.preview(db, sessionID, failed, yield* Instructions.read(failed))).toEqual({
-                initial: [{ key: Instruction.Key.make("core/instructions"), text: `Instructions from: ${rule}\ndurable rule` }],
-                update: "",
+          ).pipe(Layer.provide(LayerNode.compile(FSUtil.node)))
+          return Effect.gen(function* () {
+            yield* Effect.promise(() => fs.mkdir(directory))
+            yield* Effect.promise(() => fs.writeFile(rule, "durable rule"))
+            const { db } = yield* Database.Service
+            const bus = yield* Bus.Service
+            yield* db
+              .insert(ProjectTable)
+              .values({ id: Project.ID.global, worktree: AbsolutePath.make(tmp.path), sandboxes: [] })
+              .onConflictDoNothing()
+              .run()
+              .pipe(Effect.orDie)
+            yield* db
+              .insert(SessionTable)
+              .values({
+                id: sessionID,
+                project_id: Project.ID.global,
+                slug: "glob-cold-durable",
+                directory: tmp.path,
+                title: "Glob cold-start test",
+                version: "test",
               })
-              yield* InstructionState.prepare(db, bus, failed, sessionID)
-              expect((yield* db.select().from(InstructionStateTable).get().pipe(Effect.orDie))?.current_values).toEqual(stored?.current_values)
+              .run()
+              .pipe(Effect.orDie)
 
-              denied.value = false
-              yield* Effect.promise(() => fs.writeFile(rule, "recovered rule"))
-              const recovered = yield* discovery.load()
-              const preview = yield* InstructionState.preview(db, sessionID, recovered, yield* Instructions.read(recovered))
-              expect(preview.update).toContain("recovered rule")
-              yield* InstructionState.prepare(db, bus, recovered, sessionID)
-              yield* Effect.promise(() => fs.rm(rule))
-              const removed = yield* discovery.load()
-              expect((yield* InstructionState.preview(db, sessionID, removed, yield* Instructions.read(removed))).update).toBe(
-                "Previously loaded instructions no longer apply.",
-              )
-              yield* InstructionState.prepare(db, bus, removed, sessionID)
-              expect((yield* db.select().from(InstructionStateTable).get().pipe(Effect.orDie))?.current_values).toEqual({})
-            }).pipe(Effect.provide(instructionLayer({ configEntries, locationServiceLayer, filesystemLayer }))),
-          )
-        })
-      }),
-      Effect.provide(AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SessionProjector.node]), [
-        Bus.node.replace(Bus.configured({ persist: true })),
-      ])),
-    ),
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const discovery = yield* start()
+                yield* InstructionState.prepare(db, bus, yield* discovery.load(), sessionID)
+              }).pipe(Effect.provide(instructionLayer({ configEntries, locationServiceLayer }))),
+            )
+            const stored = yield* db.select().from(InstructionStateTable).get().pipe(Effect.orDie)
+            expect(stored?.current_values["core/instructions"]).toBeDefined()
+
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const discovery = yield* start()
+                expect(denied.calls).toBeGreaterThan(0)
+                const failed = yield* discovery.load()
+                expect(
+                  yield* InstructionState.preview(db, sessionID, failed, yield* Instructions.read(failed)),
+                ).toEqual({
+                  initial: [
+                    {
+                      key: Instruction.Key.make("core/instructions"),
+                      text: `Instructions from: ${rule}\ndurable rule`,
+                    },
+                  ],
+                  update: "",
+                })
+                yield* InstructionState.prepare(db, bus, failed, sessionID)
+                expect(
+                  (yield* db.select().from(InstructionStateTable).get().pipe(Effect.orDie))?.current_values,
+                ).toEqual(stored?.current_values)
+
+                denied.value = false
+                yield* Effect.promise(() => fs.writeFile(rule, "recovered rule"))
+                const recovered = yield* discovery.load()
+                const preview = yield* InstructionState.preview(
+                  db,
+                  sessionID,
+                  recovered,
+                  yield* Instructions.read(recovered),
+                )
+                expect(preview.update).toContain("recovered rule")
+                yield* InstructionState.prepare(db, bus, recovered, sessionID)
+                yield* Effect.promise(() => fs.rm(rule))
+                const removed = yield* discovery.load()
+                expect(
+                  (yield* InstructionState.preview(db, sessionID, removed, yield* Instructions.read(removed))).update,
+                ).toBe("Previously loaded instructions no longer apply.")
+                yield* InstructionState.prepare(db, bus, removed, sessionID)
+                expect(
+                  (yield* db.select().from(InstructionStateTable).get().pipe(Effect.orDie))?.current_values,
+                ).toEqual({})
+              }).pipe(Effect.provide(instructionLayer({ configEntries, locationServiceLayer, filesystemLayer }))),
+            )
+          })
+        }),
+        Effect.provide(
+          AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SessionProjector.node]), [
+            Bus.node.replace(Bus.configured({ persist: true })),
+          ]),
+        ),
+      ),
   )
 
   it.live("bounds live config watcher subscriptions across repeated path replacements", () =>
@@ -841,7 +919,8 @@ describe("ConfigInstructionPlugin.Plugin", () => {
             Effect.map((fs) =>
               FSUtil.Service.of({
                 ...fs,
-                scanChecked: (pattern, options) => fs.scanChecked(pattern, options).pipe(Effect.tap(() => Effect.sync(() => scans.count++))),
+                scanChecked: (pattern, options) =>
+                  fs.scanChecked(pattern, options).pipe(Effect.tap(() => Effect.sync(() => scans.count++))),
               }),
             ),
           ),
@@ -882,7 +961,7 @@ describe("ConfigInstructionPlugin.Plugin", () => {
             yield* config.setEntries([new Document({ type: "document", info: new Info({ instructions: [rule] }) })])
             yield* discovery.load()
             expect(active.count).toBe(fixedAndOne)
-            expect((yield* discovery.list())).toContainEqual(file(rule, "initial"))
+            expect(yield* discovery.list()).toContainEqual(file(rule, "initial"))
           }
           expect(active.peak).toBeLessThanOrEqual(fixedAndOne)
           const baseline = yield* readInitial(yield* discovery.load())
@@ -904,7 +983,10 @@ describe("ConfigInstructionPlugin.Plugin", () => {
               filesystemLayer,
               config: path.join(tmp.path, "global"),
               configEntries: [
-                new Document({ type: "document", info: new Info({ instructions: [path.join(tmp.path, "rule-0.md")] }) }),
+                new Document({
+                  type: "document",
+                  info: new Info({ instructions: [path.join(tmp.path, "rule-0.md")] }),
+                }),
               ],
               locationServiceLayer: Layer.succeed(
                 Location.Service,
@@ -967,7 +1049,9 @@ describe("ConfigInstructionPlugin.Plugin", () => {
               }),
             )
             return Effect.gen(function* () {
-              yield* Effect.promise(() => Promise.all([first, second, third].map((file) => fs.writeFile(file, "initial"))))
+              yield* Effect.promise(() =>
+                Promise.all([first, second, third].map((file) => fs.writeFile(file, "initial"))),
+              )
               const discovery = yield* start()
               const config = yield* Config.Test
               const watcher = yield* Watcher.Test
@@ -976,7 +1060,9 @@ describe("ConfigInstructionPlugin.Plugin", () => {
               const count = active.count
               const url = `http://127.0.0.1:${server.port}/unavailable`
               for (const next of [second, third, second]) {
-                yield* config.setEntries([new Document({ type: "document", info: new Info({ instructions: [next, url] }) })])
+                yield* config.setEntries([
+                  new Document({ type: "document", info: new Info({ instructions: [next, url] }) }),
+                ])
                 expect((yield* readUpdate(yield* discovery.load(), initial)).changed).toBe(false)
                 expect(active.count).toBe(count)
               }
@@ -1197,7 +1283,9 @@ describe("ConfigInstructionPlugin.Plugin", () => {
               Effect.provide(
                 instructionLayer({
                   config: path.join(tmp.path, "global"),
-                  configEntries: [new Document({ type: "document", info: new Info({ instructions: [first, remote] }) })],
+                  configEntries: [
+                    new Document({ type: "document", info: new Info({ instructions: [first, remote] }) }),
+                  ],
                   locationServiceLayer: Layer.succeed(
                     Location.Service,
                     Location.Service.of(location({ directory: AbsolutePath.make(tmp.path) })),
@@ -1427,16 +1515,8 @@ describe("ConfigInstructionPlugin.Plugin", () => {
       ),
   )
 
-  it.effect("isolates source failure without failing activation", () => {
-    const failingFS = Layer.effect(
-      FSUtil.Service,
-      FSUtil.Service.pipe(
-        Effect.map((fs) =>
-          FSUtil.Service.of({ ...fs, up: () => Effect.fail(new FSUtil.FileSystemError({ method: "up" })) }),
-        ),
-      ),
-    ).pipe(Layer.provide(LayerNode.compile(FSUtil.node)))
-    return Effect.gen(function* () {
+  it.effect("isolates transient environment failure without failing activation", () =>
+    Effect.gen(function* () {
       const discovery = yield* start()
       expect(
         (yield* readUpdate(
@@ -1447,112 +1527,98 @@ describe("ConfigInstructionPlugin.Plugin", () => {
     }).pipe(
       Effect.provide(
         instructionLayer({
-          filesystemLayer: failingFS,
+          environmentLayer: memoryLocalEnvironment((filepath) =>
+            Effect.fail(new Environment.Failed({ path: filepath, cause: new Error("EIO") })),
+          ),
           locationServiceLayer: Layer.succeed(
             Location.Service,
             Location.Service.of(location({ directory: AbsolutePath.make("/repo") })),
           ),
         }),
       ),
-    )
-  })
+    ),
+  )
 
-  it.effect("marks a discovered file that disappears before read as unavailable", () => {
-    const discovered = AbsolutePath.make("/repo/AGENTS.md")
-    const racingFS = Layer.effect(
-      FSUtil.Service,
-      FSUtil.Service.pipe(
-        Effect.map((fs) =>
-          FSUtil.Service.of({
-            ...fs,
-            up: () => Effect.succeed([discovered]),
-            readFileString: (file) => Effect.fail(readFailure("NotFound", "ENOENT", file)),
-          }),
-        ),
-      ),
-    ).pipe(Layer.provide(LayerNode.compile(FSUtil.node)))
-    return Effect.gen(function* () {
-      const discovery = yield* start()
-      expect(
-        (yield* readUpdate(
-          yield* discovery.load(),
-          state({ "core/instructions": [{ path: discovered, content: "old" }] }),
-        )).changed,
-      ).toBe(false)
-    }).pipe(
-      Effect.provide(
-        instructionLayer({
-          filesystemLayer: racingFS,
-          locationServiceLayer: Layer.succeed(
-            Location.Service,
-            Location.Service.of(location({ directory: AbsolutePath.make("/repo") })),
-          ),
-        }),
-      ),
-    )
-  })
+  it.live("does not remove configured instructions when a matched file becomes unreadable", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) => {
+        const configured = path.join(tmp.path, "rules.md")
+        const content = "old"
+        let denied = false
+        return Effect.gen(function* () {
+          yield* Effect.promise(() => fs.writeFile(configured, content))
+          const discovery = yield* start()
+          expect((yield* readInitial(yield* discovery.load())).text).toBe(
+            `Instructions from: ${configured}\n${content}`,
+          )
 
-  it.effect("does not remove configured instructions when a matched file becomes unreadable", () => {
-    const configured = path.resolve("/repo/rules.md")
-    const unreadableFS = Layer.effect(
-      FSUtil.Service,
-      FSUtil.Service.pipe(
-        Effect.map((fs) =>
-          FSUtil.Service.of({
-            ...fs,
-            scanChecked: () => Effect.succeed([configured]),
-            readFileString: (file) =>
-              file === configured ? Effect.fail(readFailure("Unknown", "EPERM", file)) : Effect.succeed("package"),
-          }),
-        ),
-      ),
-    ).pipe(Layer.provide(LayerNode.compile(FSUtil.node)))
-    return Effect.gen(function* () {
-      const discovery = yield* start()
-      expect(
-        (yield* readUpdate(yield* discovery.load(), state({ "core/instructions": [{ path: configured, content: "old" }] })))
-          .changed,
-      ).toBe(false)
-    }).pipe(
-      Effect.provide(
-        instructionLayer({
-          filesystemLayer: unreadableFS,
-          configEntries: [new Document({ type: "document", info: new Info({ instructions: [configured] }) })],
-          locationServiceLayer: Layer.succeed(
-            Location.Service,
-            Location.Service.of(location({ directory: AbsolutePath.make("/repo") })),
+          denied = true
+          const next = yield* discovery.load()
+          expect(yield* discovery.list()).toBe(Instructions.unavailable)
+          expect(
+            (yield* readUpdate(next, state({ "core/instructions": [{ path: configured, content }] }))).changed,
+          ).toBe(false)
+        }).pipe(
+          Effect.provide(
+            instructionLayer({
+              global: false,
+              project: false,
+              instructions: [configured],
+              environmentLayer: memoryLocalEnvironment((filepath) => {
+                if (filepath !== configured) return Effect.fail(new Environment.NotFound({ path: filepath }))
+                if (denied)
+                  return Effect.fail(
+                    new Environment.Failed({
+                      path: filepath,
+                      cause: Object.assign(new Error("EPERM"), { code: "EPERM" }),
+                    }),
+                  )
+                return Effect.succeed({
+                  info: { type: "file", size: content.length, mtimeMs: 0 },
+                  bytes: bytes(content),
+                })
+              }),
+              locationServiceLayer: Layer.succeed(
+                Location.Service,
+                Location.Service.of(location({ directory: AbsolutePath.make(tmp.path) })),
+              ),
+            }),
           ),
-        }),
-      ),
-    )
-  })
+        )
+      }),
+    ),
+  )
 
   it.effect("skips discovered files a sandbox denies and keeps the rest available", () => {
     const denied = path.resolve("/repo/AGENTS.md")
     const readable = path.resolve("/repo/packages/AGENTS.md")
-    const sandboxedFS = Layer.effect(
-      FSUtil.Service,
-      FSUtil.Service.pipe(
-        Effect.map((fs) =>
-          FSUtil.Service.of({
-            ...fs,
-            up: () => Effect.succeed([readable, denied]),
-            readFileString: (file) =>
-              file === denied ? Effect.fail(readFailure("Unknown", "EPERM", file)) : Effect.succeed("package"),
-          }),
-        ),
-      ),
-    ).pipe(Layer.provide(LayerNode.compile(FSUtil.node)))
     return Effect.gen(function* () {
       const discovery = yield* start()
       expect((yield* readInitial(yield* discovery.load())).text).toBe(`Instructions from: ${readable}\npackage`)
     }).pipe(
       Effect.provide(
         instructionLayer({
-          filesystemLayer: sandboxedFS,
+          global: false,
+          environmentLayer: memoryLocalEnvironment((filepath) => {
+            if (filepath === denied)
+              return Effect.fail(
+                new Environment.Failed({ path: filepath, cause: Object.assign(new Error("EPERM"), { code: "EPERM" }) }),
+              )
+            if (filepath === readable)
+              return Effect.succeed({
+                info: { type: "file" as const, size: 7, mtimeMs: 0 },
+                bytes: bytes("package"),
+              })
+            return Effect.fail(new Environment.NotFound({ path: filepath }))
+          }),
           locationServiceLayer: Layer.succeed(
             Location.Service,
-            Location.Service.of(location({ directory: AbsolutePath.make("/repo/packages") })),
+            Location.Service.of(
+              location(
+                { directory: AbsolutePath.make("/repo/packages") },
+                { projectDirectory: AbsolutePath.make("/repo") },
+              ),
+            ),
           ),
         }),
       ),
@@ -1561,23 +1627,18 @@ describe("ConfigInstructionPlugin.Plugin", () => {
 
   it.effect("canonicalizes boundaries and honors project opt-out", () =>
     Effect.gen(function* () {
-      const observed: { values: FSUtil.UpOptions[] } = { values: [] }
-      const observingFS = Layer.effect(
-        FSUtil.Service,
-        FSUtil.Service.pipe(
-          Effect.map((fs) =>
-            FSUtil.Service.of({
-              ...fs,
-              up: (options) => Effect.sync(() => (observed.values.push(options), [])),
-            }),
-          ),
+      const observed: string[] = []
+      const observingEnv = memoryLocalEnvironment((filepath) =>
+        Effect.sync(() => void observed.push(filepath)).pipe(
+          Effect.andThen(Effect.fail(new Environment.NotFound({ path: filepath }))),
         ),
-      ).pipe(Layer.provide(LayerNode.compile(FSUtil.node)))
+      )
 
       yield* start().pipe(
         Effect.provide(
           instructionLayer({
-            filesystemLayer: observingFS,
+            global: false,
+            environmentLayer: observingEnv,
             locationServiceLayer: Layer.succeed(
               Location.Service,
               Location.Service.of(
@@ -1590,7 +1651,8 @@ describe("ConfigInstructionPlugin.Plugin", () => {
       const disabled = yield* start().pipe(
         Effect.provide(
           instructionLayer({
-            filesystemLayer: observingFS,
+            global: false,
+            environmentLayer: observingEnv,
             project: false,
             configEntries: [
               new Document({
@@ -1610,7 +1672,8 @@ describe("ConfigInstructionPlugin.Plugin", () => {
       yield* start().pipe(
         Effect.provide(
           instructionLayer({
-            filesystemLayer: observingFS,
+            global: false,
+            environmentLayer: observingEnv,
             locationServiceLayer: Layer.succeed(
               Location.Service,
               Location.Service.of(
@@ -1625,7 +1688,196 @@ describe("ConfigInstructionPlugin.Plugin", () => {
       )
 
       const repo = path.resolve("/repo")
-      expect(observed.values).toEqual([{ targets: ["AGENTS.md", "CLAUDE.md"], start: repo, stop: repo, type: "file" }])
+      expect(observed).toEqual([path.join(repo, "AGENTS.md"), path.join(repo, "CLAUDE.md")])
     }),
+  )
+
+  it.live("loads global and configured instructions on a wrk_ workspace while skipping eager project walk", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) => {
+        const global = path.join(tmp.path, "global")
+        const home = path.join(tmp.path, "home")
+        const globalFile = path.join(global, "AGENTS.md")
+        const configuredFile = path.join(tmp.path, "custom.md")
+        const remote = "https://example.test/wrk-instructions.md"
+        const workspaceID = Workspace.ID.make("wrk_remote_global_configured")
+        const reads: string[] = []
+        const base = Environment.workspace(workspaceID, Environment.makeMemoryDriver())
+        const workspaceEnv: Environment.Interface = {
+          ...base,
+          files: {
+            ...base.files,
+            read: (filepath, range) =>
+              Effect.sync(() => void reads.push(filepath)).pipe(Effect.andThen(base.files.read(filepath, range))),
+          },
+        }
+        return Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await fs.mkdir(global, { recursive: true })
+            await fs.writeFile(globalFile, "global-rules")
+            await fs.writeFile(configuredFile, "configured-rules")
+          })
+          const discovery = yield* start()
+          const watcher = yield* Watcher.Test
+          expect(yield* watcher.subscriptions()).toEqual([])
+          expect(reads).toEqual([])
+          expect((yield* readInitial(yield* discovery.load())).text).toBe(
+            [
+              `Instructions from: ${globalFile}\nglobal-rules`,
+              `Instructions from: ${configuredFile}\nconfigured-rules`,
+              `Instructions from: ${remote}\nremote-rules`,
+            ].join("\n\n"),
+          )
+        }).pipe(
+          Effect.provide(
+            instructionLayer({
+              config: global,
+              home,
+              instructions: [configuredFile, remote],
+              http: respond((url) =>
+                url === remote ? new Response("remote-rules") : new Response(null, { status: 404 }),
+              ),
+              environmentLayer: Layer.succeed(Environment.Service, workspaceEnv),
+              locationServiceLayer: Layer.succeed(
+                Location.Service,
+                Location.Service.of(location({ directory: AbsolutePath.make("/workspace"), workspaceID })),
+              ),
+            }),
+          ),
+        )
+      }),
+    ),
+  )
+
+  it.live("preserves state on transient host stat/read failure and enforces MAX_BYTES on wrk_ workspaces", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) => {
+        const global = path.join(tmp.path, "global")
+        const home = path.join(tmp.path, "home")
+        const globalFile = path.join(global, "AGENTS.md")
+        const oversizedFile = path.join(tmp.path, "huge.md")
+        const configuredFile = path.join(tmp.path, "custom.md")
+        const workspaceID = Workspace.ID.make("wrk_host_errors")
+        const workspaceEnv = Environment.workspace(workspaceID, Environment.makeMemoryDriver())
+        const transient = (target: string) =>
+          PlatformError.systemError({
+            _tag: "Unknown",
+            module: "FileSystem",
+            method: "stat",
+            pathOrDescriptor: target,
+            cause: Object.assign(new Error("EIO"), { code: "EIO" }),
+          })
+        const failingFS = (failTarget: string) =>
+          Layer.effect(
+            FSUtil.Service,
+            Effect.gen(function* () {
+              const base = yield* FSUtil.Service
+              return FSUtil.Service.of({
+                ...base,
+                stat: (target) => (target === failTarget ? Effect.fail(transient(target)) : base.stat(target)),
+              })
+            }),
+          ).pipe(Layer.provide(AppNodeBuilder.build(FSUtil.node)))
+        const runWith = (options: { instructions?: string[]; failTarget?: string; global?: boolean }) =>
+          Effect.gen(function* () {
+            const discovery = yield* start()
+            return yield* discovery.load()
+          }).pipe(
+            Effect.provide(
+              instructionLayer({
+                config: global,
+                home,
+                global: options.global,
+                instructions: options.instructions,
+                environmentLayer: Layer.succeed(Environment.Service, workspaceEnv),
+                fsLayer: options.failTarget ? failingFS(options.failTarget) : undefined,
+                locationServiceLayer: Layer.succeed(
+                  Location.Service,
+                  Location.Service.of(location({ directory: AbsolutePath.make("/workspace"), workspaceID })),
+                ),
+              }),
+            ),
+            Effect.scoped,
+          )
+        return Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await fs.mkdir(global, { recursive: true })
+            await fs.writeFile(globalFile, "global-rules")
+            await fs.writeFile(configuredFile, "configured-rules")
+            await fs.writeFile(oversizedFile, "x".repeat(SessionInstructions.MAX_BYTES + 1))
+          })
+
+          // Oversized host configured file is skipped on a wrk_ workspace instead of read unboundedly.
+          expect((yield* readInitial(yield* runWith({ global: false, instructions: [oversizedFile] }))).text).toBe("")
+
+          // Transient host stat error on global AGENTS.md marks discovery unavailable, preserving prior state.
+          const globalUpdate = yield* readUpdate(
+            yield* runWith({ failTarget: globalFile }),
+            state({ "core/instructions": [{ path: globalFile, content: "old" }] }),
+          )
+          expect(globalUpdate.changed).toBe(false)
+
+          // Transient host stat error on a configured instruction marks discovery unavailable too.
+          const configuredUpdate = yield* readUpdate(
+            yield* runWith({ global: false, instructions: [configuredFile], failTarget: configuredFile }),
+            state({ "core/instructions": [{ path: configuredFile, content: "old" }] }),
+          )
+          expect(configuredUpdate.changed).toBe(false)
+        })
+      }),
+    ),
+  )
+
+  it.live("preserves state when a configured instruction hits a transient read failure on local locations", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) => {
+        const configuredFile = path.join(tmp.path, "custom.md")
+        return Effect.gen(function* () {
+          yield* Effect.promise(() => fs.writeFile(configuredFile, "configured-rules"))
+          const discovery = yield* start()
+          const update = yield* readUpdate(
+            yield* discovery.load(),
+            state({ "core/instructions": [{ path: configuredFile, content: "old" }] }),
+          )
+          expect(update.changed).toBe(false)
+        }).pipe(
+          Effect.provide(
+            instructionLayer({
+              global: false,
+              project: false,
+              instructions: [configuredFile],
+              environmentLayer: memoryLocalEnvironment((filepath) =>
+                Effect.fail(new Environment.Failed({ path: filepath, cause: new Error("EIO") })),
+              ),
+              locationServiceLayer: Layer.succeed(
+                Location.Service,
+                Location.Service.of(location({ directory: AbsolutePath.make(tmp.path) })),
+              ),
+            }),
+          ),
+        )
+      }),
+    ),
+  )
+
+  it.effect("degrades cleanly to [] on a bare workerd location", () =>
+    Effect.gen(function* () {
+      const discovery = yield* start()
+      const watcher = yield* Watcher.Test
+      expect(yield* watcher.subscriptions()).toEqual([])
+      expect(yield* discovery.list()).toEqual([])
+      // Available empty source must not block step initialization (InitializationBlocked).
+      expect((yield* readInitial(yield* discovery.load())).text).toBe("")
+    }).pipe(
+      Effect.provide(
+        instructionLayer({
+          environmentLayer: Layer.succeed(Environment.Service, Environment.bare()),
+          locationServiceLayer: Layer.succeed(
+            Location.Service,
+            Location.Service.of(location({ directory: AbsolutePath.make("/") })),
+          ),
+        }),
+      ),
+    ),
   )
 })

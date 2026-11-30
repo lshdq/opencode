@@ -1,11 +1,17 @@
-import { expect, test } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import { TextareaRenderable } from "@opentui/core"
+import { takeDraft } from "../src/component/prompt/draft-stash"
 import { Selection } from "../src/util/selection"
 import { createAppFixture } from "./fixture/app"
 import { tmpdir } from "./fixture/fixture"
 import { directory, json } from "./fixture/tui-client"
 
+afterEach(() => {
+  takeDraft(undefined)
+})
+
 test("real Prompt expands compact paste on cut and retains metadata through undo/redo", async () => {
+  takeDraft(undefined)
   await using state = await tmpdir()
   const location = { directory, project: { id: "proj_test", directory, canonical: directory } }
   await using app = await createAppFixture({
@@ -13,13 +19,20 @@ test("real Prompt expands compact paste on cut and retains metadata through undo
     args: { auto: true },
     config: { animations: false, prompt: { paste: "compact" } },
     fetch: async (url) => {
-      if (url.pathname === "/api/agent") return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+      if (url.pathname === "/api/agent")
+        return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
       if (url.pathname === "/api/provider") return json({ location, data: [{ id: "demo", name: "Demo" }] })
-      if (url.pathname === "/api/model") return json({ location, data: [{ id: "model", providerID: "demo", name: "Model", variants: [], cost: [], time: { released: 0 } }] })
+      if (url.pathname === "/api/model")
+        return json({
+          location,
+          data: [{ id: "model", providerID: "demo", name: "Model", variants: [], cost: [], time: { released: 0 } }],
+        })
     },
   })
   await app.ready
-  await app.waitForFrame((frame) => frame.includes("Model") && app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+  await app.waitForFrame(
+    (frame) => frame.includes("Model") && app.renderer.currentFocusedEditor instanceof TextareaRenderable,
+  )
   expect(app.captureCharFrame()).toContain("Build auto")
   app.mockInput.pressKey("F4")
   await app.waitForFrame((frame) => frame.includes("Build") && !frame.includes("Build auto"))
@@ -40,7 +53,12 @@ test("real Prompt expands compact paste on cut and retains metadata through undo
   expect(placeholder).not.toContain("line 0")
   const writes: string[] = []
   const errors: unknown[] = []
-  const clipboard = { read: async () => undefined, write: async (text: string) => { writes.push(text) } }
+  const clipboard = {
+    read: async () => undefined,
+    write: async (text: string) => {
+      writes.push(text)
+    },
+  }
   const toast = { show() {}, error: (error: unknown) => errors.push(error) }
   input.selectAll()
   await app.renderOnce()

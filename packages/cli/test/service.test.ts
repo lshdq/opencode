@@ -17,6 +17,7 @@ import { ServiceConfig } from "../src/services/service-config"
 import { ServiceRegistration } from "../src/services/service-registration"
 import { loopbackRequest } from "../script/loopback-http"
 import { isolatedEnv, transpilerCache } from "./fixture/environment"
+import { tmpdir } from "./fixture/tmpdir"
 import { testEffect } from "../../core/test/lib/effect"
 
 const it = testEffect(NodeFileSystem.layer)
@@ -86,6 +87,36 @@ test("auto-login service config persists, validates booleans, and defaults off f
   } finally {
     await fs.rm(root, { recursive: true, force: true })
   }
+})
+
+test.each([
+  [
+    ["service", "set", "password", "not-in-log"],
+    ["service", "set", "password", "<redacted>"],
+  ],
+  [
+    ["service", "set", "env", "PROVIDER_KEY", "not-in-log"],
+    ["service", "set", "env", "PROVIDER_KEY", "<redacted>"],
+  ],
+  // The command fails to parse, but its arguments are logged first.
+  [
+    ["--server", "http://127.0.0.1:9", "service", "set", "password", "not-in-log"],
+    ["--server", "http://127.0.0.1:9", "service", "set", "password", "<redacted>"],
+  ],
+])("service set keeps the value out of the CLI log: %j", async (args, logged) => {
+  await using root = await tmpdir()
+  const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "../src/index.ts"), ...args], {
+    env: isolatedEnv(root.path),
+    stdout: "ignore",
+    stderr: "ignore",
+  })
+  await child.exited
+  const directory = path.join(root.path, "data", "opencode", "log")
+  const log = (
+    await Promise.all((await fs.readdir(directory)).map((file) => Bun.file(path.join(directory, file)).text()))
+  ).join("")
+  expect(log).toContain(`args=${JSON.stringify(JSON.stringify(logged))}`)
+  expect(log).not.toContain("not-in-log")
 })
 
 // Enabling remote creates a real tunnel, so only the paths that stay local are covered here.
@@ -428,16 +459,23 @@ test("concurrent service processes elect one server", async () => {
   await fs.writeFile(config, JSON.stringify({ port }))
   const processes = Array.from({ length: 10 }, () => Bun.spawn(command, { env, stderr: "pipe", stdout: "pipe" }))
   // Drain from startup: ten booting processes must not block on a full Windows pipe.
-  const output = new Map(processes.map((child) => [child, {
-    stdout: new Response(child.stdout).text(),
-    stderr: new Response(child.stderr).text(),
-  }]))
+  const output = new Map(
+    processes.map((child) => [
+      child,
+      {
+        stdout: new Response(child.stdout).text(),
+        stderr: new Response(child.stderr).text(),
+      },
+    ]),
+  )
 
   try {
     const info = await waitForInfo(registration).catch(async (cause) => {
       processes.forEach((child) => child.kill("SIGTERM"))
       await Promise.all(processes.map((child) => child.exited))
-      const errors = await Promise.all([...output.values()].map(async (streams) => (await streams.stdout) + (await streams.stderr)))
+      const errors = await Promise.all(
+        [...output.values()].map(async (streams) => (await streams.stdout) + (await streams.stderr)),
+      )
       throw new Error(`${cause instanceof Error ? cause.message : String(cause)}\n${errors.join("\n")}`)
     })
     const winner = processes.find((process) => process.pid === info.pid)
@@ -448,9 +486,7 @@ test("concurrent service processes elect one server", async () => {
 
     expect(exited).toEqual(losers.map(() => true))
     const errors = await Promise.all(
-      losers.map(
-        async (process) => (await output.get(process)!.stdout) + (await output.get(process)!.stderr),
-      ),
+      losers.map(async (process) => (await output.get(process)!.stdout) + (await output.get(process)!.stderr)),
     )
     expect(
       losers.map((process) => process.exitCode),
@@ -644,8 +680,8 @@ test("the original managed service contender binds when the occupied port is rel
     )
     expect(new URL(endpoint.url).port).toBe(String(port))
     expect(
-      await loopbackRequest(new URL("/api/info", endpoint.url), { headers: Service.headers(endpoint) }).then((response) =>
-        response.json(),
+      await loopbackRequest(new URL("/api/info", endpoint.url), { headers: Service.headers(endpoint) }).then(
+        (response) => response.json(),
       ),
     ).toMatchObject({ pid: contender.pid, version: OPENCODE_VERSION, urls: [endpoint.url] })
     expect(contender.exitCode).toBe(null)

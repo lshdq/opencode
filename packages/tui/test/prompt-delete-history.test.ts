@@ -16,7 +16,12 @@ test.each([
   { name: "forward character is one owned step", deletes: 1, steps: 1, tail: "xy", branch: false },
   { name: "forward newline is one owned step", deletes: 1, steps: 1, tail: "\nx", branch: true },
   ...nativeHistoryCases.map((contract) => ({
-    name: `owned matrix ${contract.name}`, deletes: 0, steps: 0, tail: "", branch: false, contract,
+    name: `owned matrix ${contract.name}`,
+    deletes: 0,
+    steps: 0,
+    tail: "",
+    branch: false,
+    contract,
   })),
 ])("R-03 actual Prompt copy and POST: $name", async (item) => {
   await using state = await tmpdir()
@@ -30,18 +35,25 @@ test.each([
     config: { animations: false, tabs: { mode: "off" }, prompt: { paste: "compact" } },
     fetch: async (url, request) => {
       if (url.pathname === "/api/location") return json(location)
-      if (url.pathname === "/api/agent") return json({ location, data: [
-        { id: "build", mode: "primary", hidden: false, permissions: [] },
-      ] })
+      if (url.pathname === "/api/agent")
+        return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
       if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
-      if (url.pathname === "/api/model") return json({ location, data: [
-        { id: "model", providerID: "provider", name: "Delete model", variants: [] },
-      ] })
-      if (url.pathname === `/api/session/${id}`) return json({ data: {
-        id, title: "Delete fixture", projectID: "proj_test", location: { directory },
-        agent: "build", model: { providerID: "provider", id: "model" }, cost: 0,
-        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 1, updated: 1 },
-      } })
+      if (url.pathname === "/api/model")
+        return json({ location, data: [{ id: "model", providerID: "provider", name: "Delete model", variants: [] }] })
+      if (url.pathname === `/api/session/${id}`)
+        return json({
+          data: {
+            id,
+            title: "Delete fixture",
+            projectID: "proj_test",
+            location: { directory },
+            agent: "build",
+            model: { providerID: "provider", id: "model" },
+            cost: 0,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            time: { created: 1, updated: 1 },
+          },
+        })
       if (request.method === "GET" && /^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname)) {
         return json({ data: [], cursor: {} })
       }
@@ -54,7 +66,9 @@ test.each([
   })
   try {
     await app.ready
-    await app.waitForFrame((frame) => frame.includes("Delete model") && app.renderer.currentFocusedEditor instanceof TextareaRenderable)
+    await app.waitForFrame(
+      (frame) => frame.includes("Delete model") && app.renderer.currentFocusedEditor instanceof TextareaRenderable,
+    )
     const input = app.renderer.currentFocusedEditor
     if (!(input instanceof TextareaRenderable)) throw new Error("Prompt missing")
     await app.mockInput.pasteBracketedText(payload)
@@ -78,7 +92,10 @@ test.each([
       prepareNativeHistoryCase(input, operation, prefix)
       const before = input.plainText
       const caret = input.logicalCursor
-      operation.act(input, prefix)
+      if (operation.error) {
+        expect(() => operation.act(input, prefix)).toThrow(operation.error)
+        expect(input.editBuffer.canRedo()).toBe(true)
+      } else operation.act(input, prefix)
       if (operation.reset) {
         expect(input.editBuffer.canUndo()).toBe(false)
         expect(input.editBuffer.canRedo()).toBe(false)
@@ -92,9 +109,12 @@ test.each([
         input.redo()
         expected = `${retained}BBB1\nBBB2\nBBB3 `
       } else {
-        const steps = operation.name === "range unequal invalid" ? 0
-          : operation.name.startsWith("forward") && operation.name !== "forward repeated EOF" ? 1
-          : operation.steps
+        const steps =
+          operation.name === "range unequal invalid"
+            ? 0
+            : operation.name.startsWith("forward") && operation.name !== "forward repeated EOF"
+              ? 1
+              : operation.steps
         const after = input.plainText
         for (let index = 0; index < steps; index++) expect(input.editBuffer.undo()).not.toBeNull()
         expect(input.plainText).toBe(before)
@@ -113,7 +133,7 @@ test.each([
         input.gotoBufferEnd()
         input.insertText("#")
         expect(input.editBuffer.canRedo()).toBe(false)
-        expected = `${payload} ${operation.empty ? "" : operation.tail ?? ""}#`
+        expected = `${payload} ${operation.empty ? "" : (operation.tail ?? "")}#`
       }
     }
     const prefix = input.plainText.length
@@ -132,10 +152,23 @@ test.each([
     const copied: string[] = []
     input.selectAll()
     await app.renderOnce()
-    expect(Selection.copy(app.renderer, { show() {}, error: (error) => { throw error } }, {
-      read: async () => undefined,
-      write: async (text) => { copied.push(text) },
-    })).toBe(true)
+    expect(
+      Selection.copy(
+        app.renderer,
+        {
+          show() {},
+          error: (error) => {
+            throw error
+          },
+        },
+        {
+          read: async () => undefined,
+          write: async (text) => {
+            copied.push(text)
+          },
+        },
+      ),
+    ).toBe(true)
     await app.renderOnce()
     input.clearSelection()
     app.mockInput.pressEscape()

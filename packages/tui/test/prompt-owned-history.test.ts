@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { EditBuffer, TextareaRenderable, type ExtmarksController, type WidthMethod } from "@opentui/core"
+import { EditBuffer, TextareaRenderable, type WidthMethod } from "@opentui/core"
 import { createTestRenderer, setRendererCapabilities } from "@opentui/core/testing"
 import { bindPromptUndo, PROMPT_UNDO_BYTES, PROMPT_UNDO_LIMIT } from "../src/component/prompt/undo"
 
@@ -11,16 +11,30 @@ async function fixture(text = "abcdefghij\nx\nabcdefghij", width = 80, widthMeth
   app.renderer.root.add(input)
   input.focus()
   const metadata = { payload: "before" }
-  const dispose = bindPromptUndo(input, () => ({ ...metadata }), (snapshot) => { metadata.payload = snapshot.payload })
+  const dispose = bindPromptUndo(
+    input,
+    () => ({ ...metadata }),
+    (snapshot) => {
+      metadata.payload = snapshot.payload
+    },
+  )
   await app.renderOnce()
-  return { ...app, input, metadata, [Symbol.dispose]() { dispose(); app.renderer.destroy() } }
+  return {
+    ...app,
+    input,
+    metadata,
+    [Symbol.dispose]() {
+      dispose()
+      app.renderer.destroy()
+    },
+  }
 }
 
 test.each([false, true])("owned undo restores caret and vertical desired column (visual=%s)", async (visual) => {
   using app = await fixture()
   const buffer = app.input.editBuffer
   buffer.setCursor(0, 8)
-  const down = () => visual ? app.input.editorView.moveDownVisual() : buffer.moveCursorDown()
+  const down = () => (visual ? app.input.editorView.moveDownVisual() : buffer.moveCursorDown())
   down()
   expect(buffer.getCursorPosition()).toMatchObject({ row: 1, col: 1 })
   buffer.insertText("!")
@@ -78,9 +92,22 @@ test("selection replacement retains two logical edits, clears stale selection an
   expect(app.input.logicalCursor).toMatchObject({ row: 0, col: 5 })
 })
 
-test("native and extmark histories stay empty across edits, undo, redo, reset and disposal", async () => {
+test("clipping to a short line at a mark boundary keeps the desired column through undo", async () => {
+  using app = await fixture()
+  const buffer = app.input.editBuffer
+  const start = buffer.getLineStartOffset(1)
+  app.input.extmarks.create({ start, end: start + 1, virtual: true })
+  buffer.setCursor(0, 8)
+  app.input.editorView.moveDownVisual()
+  expect(app.input.logicalCursor).toMatchObject({ row: 1, col: 1 })
+  app.input.insertText("!")
+  app.input.undo()
+  app.input.editorView.moveDownVisual()
+  expect(app.input.logicalCursor).toMatchObject({ row: 2, col: 8 })
+})
+
+test("native history stays empty across edits, undo, redo and reset", async () => {
   using app = await fixture("seed")
-  const marks = app.input.extmarks as ExtmarksController
   for (let index = 0; index < 20; index++) {
     app.input.editBuffer.replaceText("seed")
     app.input.editBuffer.insertText("x")
@@ -88,8 +115,6 @@ test("native and extmark histories stay empty across edits, undo, redo, reset an
     app.input.redo()
     expect(EditBuffer.prototype.canUndo.call(app.input.editBuffer)).toBe(false)
     expect(EditBuffer.prototype.canRedo.call(app.input.editBuffer)).toBe(false)
-    expect(marks["history"].canUndo()).toBe(false)
-    expect(marks["history"].canRedo()).toBe(false)
   }
   app.input.editBuffer.clear()
   expect(app.input.editBuffer.undo()).toBeNull()
@@ -150,34 +175,38 @@ test("history restores complete text beyond 1 MiB through the public buffer API"
   expect(app.input.logicalCursor.col).toBe(base.length + 3)
 }, 30000)
 
-test.each(["wcwidth", "unicode", "unicode-wide"] as const)("owned history preserves text/caret across zero and wide units (%s)", async (widthMethod) => {
-  for (const text of ["中x", "👩‍💻x", "\tx", "\u0301x", "A\u0001B"]) {
-    using app = await fixture(text, 20, widthMethod)
-    app.input.editBuffer.setCursor(0, 1)
-    const caret = app.input.logicalCursor
-    app.input.editBuffer.deleteChar()
-    const after = app.input.plainText
-    const end = app.input.logicalCursor
-    for (let index = 0; index < 3; index++) {
-      expect(app.input.editBuffer.undo()).not.toBeNull()
-      expect(app.input.plainText).toBe(text)
-      expect(app.input.logicalCursor).toEqual(caret)
-      expect(app.input.editBuffer.redo()).not.toBeNull()
-      expect(app.input.plainText).toBe(after)
-      expect(app.input.logicalCursor).toEqual(end)
+test.each(["wcwidth", "unicode", "unicode-wide"] as const)(
+  "owned history preserves text/caret across zero and wide units (%s)",
+  async (widthMethod) => {
+    for (const text of ["中x", "👩‍💻x", "\tx", "\u0301x", "A\u0001B"]) {
+      using app = await fixture(text, 20, widthMethod)
+      app.input.editBuffer.setCursor(0, 1)
+      const caret = app.input.logicalCursor
+      app.input.editBuffer.deleteChar()
+      const after = app.input.plainText
+      const end = app.input.logicalCursor
+      for (let index = 0; index < 3; index++) {
+        expect(app.input.editBuffer.undo()).not.toBeNull()
+        expect(app.input.plainText).toBe(text)
+        expect(app.input.logicalCursor).toEqual(caret)
+        expect(app.input.editBuffer.redo()).not.toBeNull()
+        expect(app.input.plainText).toBe(after)
+        expect(app.input.logicalCursor).toEqual(end)
+      }
     }
-  }
-})
+  },
+)
 
-test("cleanup is safe after renderer destruction and restores controller methods", async () => {
+test("cleanup is safe after renderer destruction", async () => {
   const app = await createTestRenderer({ width: 80, height: 10 })
   const input = new TextareaRenderable(app.renderer, { id: "destroyed-history" })
   app.renderer.root.add(input)
-  const marks = input.extmarks as ExtmarksController
-  const save = marks["saveSnapshot"]
-  const dispose = bindPromptUndo(input, () => "payload", () => {})
+  const dispose = bindPromptUndo(
+    input,
+    () => "payload",
+    () => {},
+  )
   input.insertText("draft")
   app.renderer.destroy()
   expect(dispose).not.toThrow()
-  expect(marks["saveSnapshot"]).toBe(save)
 })

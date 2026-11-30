@@ -1,11 +1,11 @@
-import type { ExtmarksController, TextareaRenderable } from "@opentui/core"
+import type { TextareaRenderable } from "@opentui/core"
 
 export const PROMPT_UNDO_LIMIT = 256
 export const PROMPT_UNDO_BYTES = 16 * 1024 * 1024
 
 /** Application-owned history. Native checkpoints are never read or consumed. */
 export function bindPromptUndo<T>(input: TextareaRenderable, capture: () => T, restore: (snapshot: T) => void) {
-  const extmarks = input.extmarks as ExtmarksController
+  const extmarks = input.extmarks
   const buffer = input.editBuffer
   const view = input.editorView
   const native = {
@@ -52,15 +52,11 @@ export function bindPromptUndo<T>(input: TextareaRenderable, capture: () => T, r
     setLocalSelection: view.setLocalSelection.bind(view),
     updateLocalSelection: view.updateLocalSelection.bind(view),
   }
-  // OpenTUI 0.8.1 has no public extmark-history reset. This is the sole
-  // version-pinned TS adapter (not a native ABI/rope dependency); see 契约.md.
-  const saveMarks = extmarks["saveSnapshot"]
-  extmarks["history"].clear()
-  extmarks["saveSnapshot"] = () => {}
+  // OpenTUI keeps extmark positions in the native edit history too.
   native.clearHistory()
 
   type Cursor = ReturnType<typeof buffer.getCursorPosition>
-  type Navigation = { anchor: Cursor; delta: number; visual: boolean; last: Cursor }
+  type Navigation = { anchor: Cursor; column: number; delta: number; visual: boolean; last: Cursor }
   type State = { text: string; cursor: Cursor; metadata: T; navigation?: Navigation }
   type Entry = { before: State; textAfter: string; after?: State }
   const undo: Entry[] = []
@@ -94,7 +90,9 @@ export function bindPromptUndo<T>(input: TextareaRenderable, capture: () => T, r
   function state(): State {
     const cursor = buffer.getCursorPosition()
     return {
-      text: text(), cursor, metadata: share(capture()),
+      text: text(),
+      cursor,
+      metadata: share(capture()),
       navigation: navigation && sameCursor(cursor, navigation.last) ? { ...navigation } : undefined,
     }
   }
@@ -142,7 +140,6 @@ export function bindPromptUndo<T>(input: TextareaRenderable, capture: () => T, r
       redo.length = 0
       if (marks) navigation = undefined
       strings.clear()
-      extmarks["history"].clear()
       if (marks) extmarks.clear()
     }
   }
@@ -159,10 +156,15 @@ export function bindPromptUndo<T>(input: TextareaRenderable, capture: () => T, r
       const path = snapshot.navigation
       buffer.setCursor(path.anchor.row, path.anchor.col)
       const move = path.visual
-        ? path.delta < 0 ? editor.moveUpVisual : editor.moveDownVisual
-        : path.delta < 0 ? native.moveCursorUp : native.moveCursorDown
+        ? path.delta < 0
+          ? editor.moveUpVisual
+          : editor.moveDownVisual
+        : path.delta < 0
+          ? native.moveCursorUp
+          : native.moveCursorDown
       for (let index = 0; index < Math.abs(path.delta); index++) move()
-      if (!sameCursor(buffer.getCursorPosition(), snapshot.cursor)) buffer.setCursor(snapshot.cursor.row, snapshot.cursor.col)
+      if (!sameCursor(buffer.getCursorPosition(), snapshot.cursor))
+        buffer.setCursor(snapshot.cursor.row, snapshot.cursor.col)
     }
     navigation = snapshot.navigation
     input.requestRender()
@@ -186,20 +188,44 @@ export function bindPromptUndo<T>(input: TextareaRenderable, capture: () => T, r
     return `cursor:${target.cursor.row}:${target.cursor.col}:${target.cursor.col}`
   }
 
-  function vertical(action: () => void, visual: boolean) {
+  function vertical(action: () => void, visual: boolean, direction: -1 | 1) {
     return () => {
       const before = buffer.getCursorPosition()
       const row = visual ? view.getVisualCursor().visualRow + view.getViewport().offsetY : before.row
       const previous = navigation?.visual === visual && sameCursor(before, navigation.last) ? navigation : undefined
+      const column = previous?.column ?? (visual ? before.offset - view.getVisualSOL().offset : before.col)
       const revision = navigationRevision
       action()
-      // Extmarks may explicitly reposition inside a vertical move, resetting
-      // native desired-column. Do not resurrect the pre-snap anchor; the next
-      // vertical move must start a new chain at the actual snapped position.
       if (navigationRevision !== revision) return
       const last = buffer.getCursorPosition()
       const next = visual ? view.getVisualCursor().visualRow + view.getViewport().offsetY : last.row
-      navigation = { anchor: previous?.anchor ?? before, delta: (previous?.delta ?? 0) + next - row, visual, last }
+      const target = row + direction
+      // The native move can snap across a virtual mark without calling the JS cursor setter. Only a
+      // requested cell inside the mark is a snap; reaching its boundary by ordinary clipping is not.
+      if (next !== row && !view.hasSelection()) {
+        const mark = extmarks.getVirtual().find((mark) => mark.end === last.offset || mark.start === last.offset)
+        if (mark) {
+          const lines = visual ? view.getLogicalLineInfo() : undefined
+          const start = lines ? lines.lineStartCols[target] : buffer.getLineStartOffset(target)
+          const width = lines?.lineWidthCols[target]
+          const innerWrap = lines && lines.lineSources[target] === lines.lineSources[target + 1]
+          const offset =
+            start === undefined
+              ? undefined
+              : start + (width === undefined ? column : Math.min(column, Math.max(0, width - (innerWrap ? 1 : 0))))
+          if (offset !== undefined && mark.start < offset && offset < mark.end) {
+            navigation = undefined
+            return
+          }
+        }
+      }
+      navigation = {
+        anchor: previous?.anchor ?? before,
+        column,
+        delta: (previous?.delta ?? 0) + next - row,
+        visual,
+        last,
+      }
     }
   }
 
@@ -247,13 +273,13 @@ export function bindPromptUndo<T>(input: TextareaRenderable, capture: () => T, r
     redo: () => step(false),
     canUndo: () => undo.length > 0,
     canRedo: () => redo.length > 0,
-    moveCursorUp: vertical(native.moveCursorUp, false),
-    moveCursorDown: vertical(native.moveCursorDown, false),
+    moveCursorUp: vertical(native.moveCursorUp, false, -1),
+    moveCursorDown: vertical(native.moveCursorDown, false, 1),
   })
   Object.assign(view, {
     deleteSelectedText: record(editor.deleteSelectedText),
-    moveUpVisual: vertical(editor.moveUpVisual, true),
-    moveDownVisual: vertical(editor.moveDownVisual, true),
+    moveUpVisual: vertical(editor.moveUpVisual, true, -1),
+    moveDownVisual: vertical(editor.moveDownVisual, true, 1),
   })
   // OpenTUI 0.8 replaces selections atomically. Keep the fork's two logical edits
   // (delete selection, then insert), using public methods so both enter our history.
@@ -274,8 +300,6 @@ export function bindPromptUndo<T>(input: TextareaRenderable, capture: () => T, r
     navigation = undefined
     strings.clear()
     if (!input.isDestroyed) native.clearHistory()
-    extmarks["history"].clear()
-    extmarks["saveSnapshot"] = saveMarks
     Object.assign(buffer, native)
     Object.assign(buffer, cursorMethods)
     Object.assign(view, editor)
