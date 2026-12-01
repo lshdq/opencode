@@ -394,6 +394,30 @@ describe("Windows build isolation", () => {
   }, 60_000)
 
   test.skipIf(process.platform !== "win32")(
+    "leaves a tracked regular declaration file and its index entry unchanged",
+    async () => {
+      await mkdir(fixtureParent, { recursive: true })
+      const root = await mkdtemp(path.join(fixtureParent, "regular-declaration-test-"))
+      const file = "packages/app/src/custom-elements.d.ts"
+      const declaration = '/// <reference path="../../ui/src/custom-elements.d.ts" />\nexport {}'
+      const edited = declaration + "\n// local edit\n"
+      try {
+        await execute(["git", "init", "--quiet"], root)
+        await Bun.write(path.join(root, file), declaration)
+        await execute(["git", "add", "--", file], root)
+        const entry = await execute(["git", "ls-files", "--stage", "--", file], root)
+        await Bun.write(path.join(root, file), edited)
+        await repairWindowsLinks(root)
+        expect((await lstat(path.join(root, file))).isFile()).toBe(true)
+        expect(await Bun.file(path.join(root, file)).text()).toBe(edited)
+        expect(await execute(["git", "ls-files", "--stage", "--", file], root)).toBe(entry)
+      } finally {
+        await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+      }
+    },
+  )
+
+  test.skipIf(process.platform !== "win32")(
     "repairs only untouched indexed symlink placeholders and keeps Git clean",
     async () => {
       const parent = fixtureParent

@@ -7,6 +7,8 @@ export async function repairWindowsLinks(root: string) {
   for (const file of ["packages/app/src/custom-elements.d.ts", "packages/enterprise/src/custom-elements.d.ts"]) {
     const indexed = await execute(["git", "ls-files", "--stage", "--", file], root)
     if (!indexed) continue
+    // Upstream now tracks the app declaration as a regular file.
+    if (indexed.startsWith("100644 ")) continue
     if (!indexed.startsWith("120000 ")) throw new Error(`Expected tracked symlink: ${file}`)
     if ((await lstat(path.join(root, file))).isSymbolicLink()) continue
     const target = await execute(["git", "show", `:${file}`], root)
