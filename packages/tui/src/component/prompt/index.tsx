@@ -212,14 +212,13 @@ export function Prompt(props: PromptProps) {
   const dialog = useDialog()
   const toast = useToast()
   const status = createMemo(() => data.session.status(props.sessionID ?? ""))
-  const childRunning = createMemo(
-    () =>
-      status() === "idle" &&
-      !!props.sessionID &&
-      data.session
-        .family(props.sessionID)
-        .some((id) => id !== props.sessionID && data.session.status(id) === "running"),
-  )
+  const backgroundStatus = createMemo(() => {
+    const sessionID = props.sessionID
+    if (status() !== "idle" || !sessionID) return
+    if (data.session.family(sessionID).some((id) => id !== sessionID && data.session.status(id) === "running"))
+      return "Subagent working"
+    if (data.shell.listBySession(sessionID).some((shell) => shell.status === "running")) return "Shell running"
+  })
   const stash = usePromptStash()
   const keymap = Keymap.use()
   const renderer = useRenderer()
@@ -2170,7 +2169,7 @@ export function Prompt(props: PromptProps) {
                       </text>
                     </box>
                   </Match>
-                  <Match when={childRunning()}>
+                  <Match when={backgroundStatus()}>
                     <box flexDirection="row" gap={1} flexGrow={1} minWidth={0} justifyContent="flex-start">
                       <box marginLeft={1}>
                         <Show when={animationsEnabled()} fallback={<text fg={theme.text.muted}>[⋯]</text>}>
@@ -2178,7 +2177,7 @@ export function Prompt(props: PromptProps) {
                         </Show>
                       </box>
                       <text fg={theme.text.base} wrapMode="none" truncate flexShrink={1}>
-                        Subagent working
+                        {backgroundStatus()}
                       </text>
                     </box>
                   </Match>
