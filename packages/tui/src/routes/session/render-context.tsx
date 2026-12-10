@@ -35,6 +35,8 @@ export const context = createContext<{
   /** True when the session has no idle markers, so turn footers end at the next prompt. */
   legacyTurns: () => boolean
   config: ReturnType<typeof useConfig>["data"]
+  /** Shared timestamp formatting for the transcript; standalone previews can omit it. */
+  messageTime?: (created: number) => string | undefined
   mutatePending: (action: PendingAction, inboxID: string) => Promise<boolean>
   pendingDelivery: (inboxID: string) => SessionInbox.Delivery | undefined
   find: {

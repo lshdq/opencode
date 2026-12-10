@@ -134,6 +134,7 @@ import { context, use, type PendingAction } from "./render-context"
 import {
   INLINE_TOOL_ICON_WIDTH,
   InlineToolRow,
+  MessageTimestamp,
   ReasoningPart,
   SessionMedia,
   TextPart,
@@ -187,6 +188,14 @@ export function Session(props: {
   const args = useArgs()
   const configState = useConfig()
   const config = configState.data
+  const [messageDay, setMessageDay] = createSignal(Date.now())
+  // All transcript rows use the same local day, even if the chat sits idle across midnight.
+  createEffect(() => {
+    const midnight = new Date(messageDay())
+    midnight.setHours(24, 0, 0, 0)
+    const timer = setTimeout(() => setMessageDay(Date.now()), Math.max(1, midnight.getTime() - Date.now()))
+    onCleanup(() => clearTimeout(timer))
+  })
   const theme = useTheme()
   const promptRef = usePromptRef()
   const session = createMemo(() => data.session.get(route.sessionID))
@@ -299,7 +308,13 @@ export function Session(props: {
     enabled: () => props.sidebarVisible && dimensions().width - props.verticalTabsWidth <= 120 && !disabled(),
     commands: [{ bind: "escape,ctrl+c", title: "Close sidebar", group: "Session", run: props.onToggleSidebar }],
   }))
-  const contentWidth = createMemo(() => (props.width ?? dimensions().width - props.verticalTabsWidth) - 4)
+  const paneWidth = () => props.width ?? dimensions().width - props.verticalTabsWidth
+  const contentWidth = createMemo(() => paneWidth() - 4)
+  const transcriptPadding = createMemo(() => (dimensions().width < 44 ? 1 : 2))
+  // Use the narrower user bubble for both labels. The scrollbar and its padding take three more columns.
+  const messageTimeWidth = createMemo(
+    () => paneWidth() - 2 * transcriptPadding() - 5 - (showScrollbar() ? 3 : 0),
+  )
   const models = createMemo(() => data.location.model.list(location()) ?? [])
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
@@ -456,6 +471,8 @@ export function Session(props: {
     const node = scroll.getChildren().find((node) => node.height > 0 && node.y + node.height > scroll.viewport.y)
     if (node) afterLayout(scroll.anchor(node))
   }
+  // Toggling timestamps changes the height of messages above the viewport, too.
+  createEffect(on(() => config.session.timestamps, pinAbove, { defer: true }))
 
   // Tail-first transcript mounting: only the newest rows mount when the session opens. Older rows
   // mount on demand near the top, keeping inactive tabs cheap to tear down. While the reader stays
@@ -1385,7 +1402,7 @@ export function Session(props: {
       },
     },
     {
-      title: configState.data.session.timestamps ? "Hide assistant timestamps" : "Show assistant timestamps",
+      title: config.session.timestamps ? "Hide message timestamps" : "Show message timestamps",
       id: "session.toggle.timestamps",
       group: "Session",
       palette: true as const,
@@ -1732,6 +1749,8 @@ export function Session(props: {
         messageIndex: (messageID) => messageIndexes().get(messageID),
         legacyTurns: legacy,
         config,
+        messageTime: (created) =>
+          config.session.timestamps ? Locale.messageTime(created, messageDay(), messageTimeWidth()) : undefined,
         mutatePending,
         pendingDelivery: (inboxID) => pendingDeliveries().get(inboxID),
         find: {
@@ -1759,8 +1778,8 @@ export function Session(props: {
           flexGrow={1}
           minHeight={0}
           paddingBottom={1}
-          paddingLeft={dimensions().width < 44 ? 1 : 2}
-          paddingRight={dimensions().width < 44 ? 1 : 2}
+          paddingLeft={transcriptPadding()}
+          paddingRight={transcriptPadding()}
         >
           <Show when={session()}>
             <box flexGrow={1} minHeight={0} position="relative">
@@ -2328,29 +2347,8 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
             <span style={{ fg: theme.text.muted }}> · interrupted</span>
           </Show>
         </text>
-        <Show when={config.data.session.timestamps}>
-          <AssistantTimestamp created={props.message.time.created} />
-        </Show>
       </box>
     </>
-  )
-}
-
-export function AssistantTimestamp(props: { created: number }) {
-  const theme = useTheme()
-  const dimensions = useTerminalDimensions()
-  const [now, setNow] = createSignal(Date.now())
-  // Re-evaluate the date at local midnight, even for an idle open transcript.
-  createEffect(() => {
-    const next = new Date(now())
-    next.setHours(24, 0, 0, 0)
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(1, next.getTime() - Date.now()))
-    onCleanup(() => clearTimeout(timer))
-  })
-  return (
-    <text fg={theme.text.muted} wrapMode="none" truncate>
-      {Locale.messageTime(props.created, now(), dimensions().width < 26)}
-    </text>
   )
 }
 
@@ -2780,6 +2778,9 @@ function UserMessage(props: { message: SessionMessageUser }) {
                 }}
               </For>
             </box>
+          </Show>
+          <Show when={!delivery()}>
+            <MessageTimestamp created={props.message.time.created} />
           </Show>
         </box>
       </box>

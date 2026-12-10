@@ -204,6 +204,20 @@ function ReasoningHeader(props: {
   )
 }
 
+export function MessageTimestamp(props: { created: number }) {
+  const ctx = use()
+  const theme = useTheme()
+  return (
+    <Show when={ctx.messageTime?.(props.created)}>
+      {(time) => (
+        <text fg={theme.text.muted} selectable={false} wrapMode="none" truncate>
+          {time()}
+        </text>
+      )}
+    </Show>
+  )
+}
+
 export function TextPart(props: {
   last: boolean
   part: SessionMessageAssistantText
@@ -240,6 +254,10 @@ export function TextPart(props: {
           fg={theme.markdown.text}
           bg={theme.background.base}
         />
+        {/* Keep metadata below the Markdown so toggling it does not shift the body within an anchored row. */}
+        <Show when={props.message.content.find((part) => part.type === "text" && part.text.trim()) === props.part}>
+          <MessageTimestamp created={props.message.time.created} />
+        </Show>
       </box>
       <SessionMedia match={inPart(props.message.id, props.partID)} />
     </Show>

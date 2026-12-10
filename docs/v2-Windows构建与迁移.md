@@ -79,7 +79,7 @@ smoke 使用新建目录中的 HOME/USERPROFILE、APPDATA/LOCALAPPDATA、XDG con
 
 - **F4**（可通过 `permission.mode` keybind 重绑定）在 prompt/autoaccept 间双向切换，作用于当前 TUI 实例及其标签；也能把 `--auto` 启动的实例切回 prompt。它不是设置保存操作，不会修改 cli.json，显式 deny 仍有效。
 - `/settings` → Session → **Permissions** 修改持久默认 `session.permissions`（`prompt` / `autoaccept`）。F4 手动覆盖的优先级高于该默认以及 `--auto`，覆盖持续到当前实例结束；不要把修改默认设置误认为清除了已有实例覆盖。
-- `/settings` → Session → **Assistant timestamps** 控制持久的 `session.timestamps`，默认关闭。显示的是助手消息**创建时间**，不是 duration；也可用命令面板 Show/Hide assistant timestamps（`session.toggle.timestamps`，默认没有快捷键）。
+- `/settings` → Session → **Message timestamps** 控制持久的 `session.timestamps`，默认开启。用户消息显示送达时间，助手正文显示消息创建时间；排队提示、工具和思考不单独标时。也可用命令面板 Show/Hide message timestamps（`session.toggle.timestamps`，默认没有快捷键）。
 - Ctrl+X 只在聚焦、可编辑且有有效选区时剪切；无选区仍保留 leader。应用层统一管理文本、光标、附件和粘贴载荷的撤销/重做，不按 OpenTUI 内部 checkpoint 数量猜测元数据。
 - **Prompt 输入历史最多保留最近256个逻辑编辑步骤，并受16 MiB历史保留预算约束**；任一上限触发时淘汰最旧完整记录，不能只撤销文本而丢失对应附件/占位元数据。预算覆盖应用历史，不代表整个 renderer 的内存上限。新编辑清空 redo 分支；`setText`/`setTextOwned`、`clear`、`clearHistory` 重置窗口，普通可撤销 `replaceText` 仍记录逻辑步骤。该限制仅针对输入框 undo/redo，不是 Session 消息撤回。
 

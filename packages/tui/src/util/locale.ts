@@ -17,14 +17,19 @@ export function datetime(input: number): string {
 }
 
 /** Local creation time; retain a date for older messages even on narrow terminals. */
-export function messageTime(input: number, now = Date.now(), compact = false): string {
+export function messageTime(input: number, now = Date.now(), width = Infinity): string {
   const date = new Date(input)
   const today = new Date(now)
   const pad = (value: number) => String(value).padStart(2, "0")
+  const compact = width < 19
   const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}${compact ? "" : `:${pad(date.getSeconds())}`}`
   if (date.toDateString() === today.toDateString()) return clock
   const day = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-  return `${compact && date.getFullYear() === today.getFullYear() ? day : `${date.getFullYear()}-${day}`} ${clock}`
+  const year = date.getFullYear()
+  if (compact && year === today.getFullYear()) return `${day} ${clock}`
+  if (width >= 16) return `${year}-${day} ${clock}`
+  const shortYear = pad(year % 100)
+  return `${width >= 14 ? `${shortYear}-${day}` : `${shortYear}${day.replace("-", "")}`} ${clock}`
 }
 
 export function number(num: number): string {

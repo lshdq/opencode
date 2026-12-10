@@ -29,7 +29,15 @@ test("a resize away from the bottom unmounts rows far from the viewport", async 
       model: { providerID: "fixture", id: "fixture" },
       finish: "stop" as const,
       time: { created: turn * 10 + 1, completed: turn * 10 + 2 },
-      content: [{ type: "text" as const, text: `Answer ${turn}` }],
+      content: [
+        {
+          type: "text" as const,
+          text:
+            turn === 119
+              ? Array.from({ length: 40 }, (_, line) => `Answer 119 line ${line}`).join("\n\n")
+              : `Answer ${turn}`,
+        },
+      ],
     },
   ]).flat()
   await using app = await createAppFixture({
@@ -45,6 +53,7 @@ test("a resize away from the bottom unmounts rows far from the viewport", async 
         "session.messages_last_user": "ctrl+shift+u",
         "session.message.user.previous": "ctrl+shift+p",
         "session.page.up": "ctrl+shift+k",
+        "session.toggle.timestamps": "f9",
       },
     },
     fetch: (url) => {
@@ -107,6 +116,17 @@ test("a resize away from the bottom unmounts rows far from the viewport", async 
   expect(mounted(119)).toBe(false)
   expect(transcript.getChildren().length).toBeLessThan(total / 2)
 
+  // Put a fully visible message at the top before changing every message's height.
+  const row = transcript.getRenderable(id(turn, 0))
+  if (!row) throw new Error("Missing anchor message")
+  transcript.scrollTo(transcript.scrollTop + row.y - transcript.viewport.y)
+  await app.renderOnce()
+  const beforeToggle = anchor()
+  expect(beforeToggle?.text).toBe(`Prompt ${turn}`)
+  app.mockInput.pressKey("F9")
+  await app.waitForFrame((frame) => app.config().session?.timestamps === false && !/\d{4}-\d{2}-\d{2} /.test(frame))
+  expect(anchor()).toEqual(beforeToggle)
+
   // Scrolling back up mounts the older rows again, and End returns to the latest turn.
   for (let page = 0; page < 200 && !app.captureCharFrame().includes("Prompt 0\n"); page++) {
     app.mockInput.pressKey("k", { ctrl: true, shift: true })
@@ -115,4 +135,20 @@ test("a resize away from the bottom unmounts rows far from the viewport", async 
   await waitForHighlightedFrame(app, (frame) => /Prompt 0\s/.test(frame))
   app.mockInput.pressKey("END")
   await waitForHighlightedFrame(app, (frame) => frame.includes("Answer 119") && !frame.includes("Jump to latest"))
+
+  // Read inside a long reply. The message and the line within its Markdown must both stay anchored.
+  const reply = transcript.getRenderable(id(119, 1))
+  if (!reply) throw new Error("Missing long reply")
+  transcript.scrollTo(transcript.scrollTop + reply.y - transcript.viewport.y + 12)
+  const answerLine = "Answer 119 line 12"
+  const answerPosition = (frame: string) => frame.split("\n").findIndex((line) => line.includes(answerLine))
+  const reading = await waitForHighlightedFrame(app, (frame) => answerPosition(frame) > 0)
+  const replyHeight = reply.height
+  for (const enabled of [true, false]) {
+    app.mockInput.pressKey("F9")
+    const toggled = await app.waitForFrame(
+      (frame) => reply.height === replyHeight + (enabled ? 1 : 0) && frame.includes(answerLine),
+    )
+    expect(answerPosition(toggled)).toBe(answerPosition(reading))
+  }
 })
