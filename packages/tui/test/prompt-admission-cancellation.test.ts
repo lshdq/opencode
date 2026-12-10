@@ -216,7 +216,7 @@ test.each(["create", "model"] as const)("navigation during %s does not steal the
   if (stage === "create") {
     app.mockInput.pressKey("F7")
     await app.waitFor(() => app.renderer.currentFocusedEditor instanceof InputRenderable)
-    const frame = await app.waitForFrame((frame) => frame.includes("Sessions") && frame.includes("Cancel fixture"))
+    const frame = await app.waitForFrame((frame) => frame.includes("Search sessions") && frame.includes("Cancel fixture"))
     const lines = frame.split("\n")
     const row = lines.findLastIndex((line) => line.includes("Cancel fixture"))
     await app.mockMouse.click(lines[row].indexOf("Cancel fixture") + 1, row)

@@ -17,7 +17,7 @@ import { playSoundById } from "@/shell/notifications/sound"
 import type { createNotificationCoordinator } from "@/shell/notifications/coordinator"
 import { ServerConnection } from "@/runtime/server/registry"
 import { sessionIDHasOpenTab, useTabs } from "@/shell/tabs/tabs"
-import { useServer } from "@/runtime/server/current"
+import { useServer } from "@/runtime/server/current-context"
 import {
   INITIAL_LEGACY_MIGRATION_STATE,
   INITIAL_VIEW_REPORT_STATE,
@@ -149,12 +149,15 @@ export function createServerNotificationState(input: {
   key: ServerConnection.Key
   coordinator: ReturnType<typeof createNotificationCoordinator>
   muted: (sessionID: string) => boolean
+  /** The server is hidden, so it plays no sounds and shows no notifications. */
+  hidden?: () => boolean
   preferencesLoaded?: Promise<unknown>
 }) {
   const platform = usePlatform()
   const settings = useSettings()
   const language = useLanguage()
   const tabs = useTabs()
+  const serverHidden = () => input.hidden?.() ?? false
   const disposed = { value: false }
   // An active or unprocessed terminal event is retained so replayed events cannot notify twice while it is handled.
   const terminal = new Map<string, TerminalMarker>()
@@ -1071,9 +1074,11 @@ export function createServerNotificationState(input: {
   }
 
   const handleRequest = async (kind: keyof typeof requestTitles, sessionID: string, requestID: string) => {
+    if (serverHidden()) return
+
     const session = await lookup(sessionID)
 
-    if (!session || disposed.value) return
+    if (!session || disposed.value || serverHidden()) return
 
     const target = sessionIDHasOpenTab(tabs.store, input.key, sessionID)
       ? sessionID
@@ -1088,9 +1093,14 @@ export function createServerNotificationState(input: {
 
       if (kind !== "permission") return input.data.session.form.list(sessionID)?.some((form) => form.id === requestID)
 
-      if (settings.permissions.autoApproves(projectSettingsKey(input.sdk.scope, session.projectID))) return false
+      const request = input.data.session.permission.list(sessionID)?.find((item) => item.id === requestID)
 
-      return input.data.session.permission.list(sessionID)?.some((request) => request.id === requestID)
+      if (!request) return false
+
+      return (
+        request.metadata?.required === true ||
+        !settings.permissions.autoApproves(projectSettingsKey(input.sdk.scope, session.projectID))
+      )
     }
 
     if (!pending()) return

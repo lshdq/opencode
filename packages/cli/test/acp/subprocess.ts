@@ -7,7 +7,7 @@ import type {
 import fs from "node:fs/promises"
 import path from "node:path"
 import { isolatedEnv, isolatedRoot } from "../fixture/environment"
-import { startupTimeout, stopOwned } from "../fixture/service-lifecycle"
+import { stopOwned } from "../fixture/service-lifecycle"
 
 type JsonRpcRequest = {
   readonly jsonrpc: "2.0"
@@ -29,36 +29,19 @@ export type JsonRpcResponse<T> = {
   readonly error?: JsonRpcError
 }
 
-type JsonRpcNotification<T> = {
-  readonly jsonrpc: "2.0"
-  readonly method: string
-  readonly params: T
-}
-
 type JsonRpcMessage = Record<string, unknown>
 
 type Waiter = {
   readonly predicate: (message: JsonRpcMessage) => boolean
   readonly resolve: (message: JsonRpcMessage) => void
   readonly reject: (error: Error) => void
-  readonly timer: ReturnType<typeof setTimeout>
+  readonly description: string
 }
 
 export type AcpProcess = {
   readonly pid: number
   readonly exited: Promise<number>
-  readonly request: <T>(method: string, params?: unknown, timeoutMs?: number) => Promise<JsonRpcResponse<T>>
-  readonly send: <T>(
-    method: string,
-    params?: unknown,
-    timeoutMs?: number,
-  ) => { readonly id: number; readonly response: Promise<JsonRpcResponse<T>> }
-  readonly notify: (method: string, params: unknown) => Promise<void>
-  readonly waitForNotification: <T>(
-    method: string,
-    predicate: (params: T) => boolean,
-    timeoutMs?: number,
-  ) => Promise<JsonRpcNotification<T>>
+  readonly request: <T>(method: string, params?: unknown) => Promise<JsonRpcResponse<T>>
   readonly waitForMessage: (predicate: Waiter["predicate"], description: string) => Promise<JsonRpcMessage>
   readonly close: () => Promise<number>
   readonly stderr: () => string
@@ -163,18 +146,13 @@ async function removeRoot(root: string, deadline = Date.now() + 15_000): Promise
 
 export function initialize(acp: AcpProcess) {
   // A cold agent starts its own server and loads its plugins before it can answer; on the merge lane's loaded box
-  // that has taken over 20 s (both sides failed their first request in suites-20261118-210025). The suites' own
-  // budget is 60 s, so the first request waits most of it rather than failing while the agent is still starting.
+  // that has taken over 20 s, so the first request waits on the answer itself, within the suite's 60 s test timeout.
   return acp
-    .request<InitializeResponse>(
-      "initialize",
-      {
-        protocolVersion: 1,
-        clientCapabilities: { _meta: { "terminal-auth": true } },
-        clientInfo: { name: "opencode-local-acp", version: "0.1.0" },
-      },
-      50_000,
-    )
+    .request<InitializeResponse>("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: { _meta: { "terminal-auth": true } },
+      clientInfo: { name: "opencode-local-acp", version: "0.1.0" },
+    })
     .then(expectOk)
 }
 
@@ -294,10 +272,11 @@ function spawnAcp(input: { readonly env: Record<string, string | undefined> }): 
   const fail = (error: Error) => {
     if (failure) return
     failure = error
-    waiters.splice(0).forEach((waiter) => {
-      clearTimeout(waiter.timer)
-      waiter.reject(error)
-    })
+    // Names what each pending wait was for. When a wait hangs until the test timeout, the runner kills the agent, and
+    // this rejection carries the description and the agent's stderr.
+    waiters
+      .splice(0)
+      .forEach((waiter) => waiter.reject(new Error(`${error.message} (waiting for ${waiter.description})`)))
   }
 
   const dispatch = (message: JsonRpcMessage) => {
@@ -306,10 +285,18 @@ function spawnAcp(input: { readonly env: Record<string, string | undefined> }): 
       messages.push(message)
       return
     }
-    const waiter = waiters.splice(index, 1)[0]
-    clearTimeout(waiter.timer)
-    waiter.resolve(message)
+    waiters.splice(index, 1)[0].resolve(message)
   }
+
+  const errors = (async () => {
+    const reader = child.stderr.getReader()
+    while (true) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      stderr += errorDecoder.decode(chunk.value, { stream: true })
+    }
+    stderr += errorDecoder.decode()
+  })()
 
   const output = (async () => {
     const reader = child.stdout.getReader()
@@ -328,86 +315,49 @@ function spawnAcp(input: { readonly env: Record<string, string | undefined> }): 
     }
     buffered += decoder.decode()
     if (buffered.trim()) dispatch(parseMessage(buffered.trim()))
+    // Read the last stderr lines, which usually name the crash, before reporting it. A process the agent started can
+    // inherit stderr and keep it open, so stop waiting for it once the agent itself has exited.
+    await Promise.race([errors.catch(() => undefined), child.exited])
     fail(new Error(`ACP exited before another response${stderr ? `: ${stderr}` : ""}`))
   })().catch((error) => fail(asError(error)))
 
-  const errors = (async () => {
-    const reader = child.stderr.getReader()
-    while (true) {
-      const chunk = await reader.read()
-      if (chunk.done) break
-      stderr += errorDecoder.decode(chunk.value, { stream: true })
-    }
-    stderr += errorDecoder.decode()
-  })()
-
-  const take = (predicate: (message: JsonRpcMessage) => boolean, timeoutMs: number, description: string) => {
+  // A waiter settles when its message arrives or the process fails; a message that never comes hangs until the test
+  // timeout rather than racing a wall-clock budget that a cold agent on a loaded runner can exceed.
+  const take = (predicate: (message: JsonRpcMessage) => boolean, description: string) => {
     const index = messages.findIndex(predicate)
     if (index !== -1) return Promise.resolve(messages.splice(index, 1)[0])
     if (failure) return Promise.reject(failure)
-    return new Promise<JsonRpcMessage>((resolve, reject) => {
-      const waiter: Waiter = {
-        predicate,
-        resolve,
-        reject,
-        timer: setTimeout(() => {
-          const index = waiters.indexOf(waiter)
-          if (index !== -1) waiters.splice(index, 1)
-          reject(new Error(`Timed out waiting for ${description}${stderr ? `: ${stderr}` : ""}`))
-        }, timeoutMs),
-      }
-      waiters.push(waiter)
-    })
+    return new Promise<JsonRpcMessage>((resolve, reject) => waiters.push({ predicate, resolve, reject, description }))
   }
 
-  const write = async (message: JsonRpcRequest | JsonRpcNotification<unknown>) => {
+  const write = async (message: JsonRpcRequest) => {
     if (inputClosed) throw new Error("ACP stdin is closed")
     await child.stdin.write(encoder.encode(`${JSON.stringify(message)}\n`))
     await child.stdin.flush()
   }
 
-  const send = <T>(method: string, params?: unknown, timeoutMs = method === "initialize" ? startupTimeout : 20_000) => {
+  const request = <T>(method: string, params?: unknown) => {
     const id = nextID++
     const request: JsonRpcRequest =
       params === undefined ? { jsonrpc: "2.0", id, method } : { jsonrpc: "2.0", id, method, params }
-    const response = write(request).then(async () => {
-      // initialize includes the same Windows source import/startup work as the service fixture.
-      // Keep ordinary RPC and EOF budgets unchanged after startup.
-      const response = await take(
-        (message) => isResponse(message) && message.id === id,
-        timeoutMs,
-        `${method} response`,
-      )
+    return write(request).then(async () => {
+      const response = await take((message) => isResponse(message) && message.id === id, `${method} response`)
       if (!isResponse<T>(response)) throw new Error(`Invalid ACP response: ${JSON.stringify(response)}`)
       return response
     })
-    return { id, response }
   }
 
   return {
     pid: child.pid,
     exited: child.exited,
-    request: <T>(method: string, params?: unknown, timeoutMs?: number) => send<T>(method, params, timeoutMs).response,
-    send,
-    notify: (method: string, params: unknown) => write({ jsonrpc: "2.0", method, params }),
-    async waitForNotification<T>(method: string, predicate: (params: T) => boolean, timeoutMs = 20_000) {
-      const notification = await take(
-        (message) => isNotification<T>(message) && message.method === method && predicate(message.params),
-        timeoutMs,
-        `${method} notification`,
-      )
-      if (!isNotification<T>(notification)) {
-        throw new Error(`Invalid ACP notification: ${JSON.stringify(notification)}`)
-      }
-      return notification
-    },
-    waitForMessage: (predicate, description) => take(predicate, 10_000, description),
+    request,
+    waitForMessage: take,
     async close() {
       if (!inputClosed) {
         inputClosed = true
         await child.stdin.end()
       }
-      const exitCode = await withTimeout(child.exited, 5_000, "ACP did not exit after stdin EOF")
+      const exitCode = await child.exited
       await Promise.all([output, errors])
       if (exitCode !== 0) throw new Error(`ACP exited with ${exitCode}: ${stderr}`)
       return exitCode
@@ -436,22 +386,8 @@ function isResponse<T>(message: JsonRpcMessage): message is JsonRpcMessage & Jso
   return message.jsonrpc === "2.0" && typeof message.id === "number" && !("method" in message)
 }
 
-function isNotification<T>(message: JsonRpcMessage): message is JsonRpcMessage & JsonRpcNotification<T> {
-  return message.jsonrpc === "2.0" && typeof message.method === "string" && !("id" in message)
-}
-
 function asError(error: unknown) {
   return error instanceof Error ? error : new Error(String(error))
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string) {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  return Promise.race([
-    promise,
-    new Promise<T>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), timeoutMs)
-    }),
-  ]).finally(() => clearTimeout(timer))
 }
 
 function completion(text: string) {

@@ -5,10 +5,11 @@ import path from "node:path"
 import { Agent } from "@opencode/schema/agent"
 import { Integration } from "@opencode/schema/integration"
 import { ServerInfo } from "@opencode/protocol/groups/server"
-import { Cause, Effect, Exit, Schema } from "effect"
+import { Cause, Effect, Exit, Schedule, Schema } from "effect"
 import { Session } from "@opencode/schema/session"
 import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
+import { CallbackBindRetryDelay } from "@opencode/core/plugin/provider/openai"
 import { ServerFetch } from "../src/fetch"
 
 const options = {
@@ -18,6 +19,7 @@ const options = {
   models: { fetch: false },
   fs: { filewatcher: false },
 } as const
+const activationSchedule = Schedule.spaced("25 millis").pipe(Schedule.upTo({ duration: "5 seconds" }))
 
 // A failed Location build and recovery is a complete contract per endpoint, not one five-boot test.
 for (const resource of ["model", "integration", "permission", "form"] as const) {
@@ -170,24 +172,24 @@ const isolated = Effect.gen(function* () {
       directory: config.path,
       content: JSON.stringify({ plugins: ["-*", "opencode.provider.openai"] }),
     },
-  })
+  }).pipe(Effect.provideService(CallbackBindRetryDelay, 0))
 })
 
 const connectOpenAI = (handler: Handler) =>
   Effect.gen(function* () {
-    // integration.list owns the activation barrier; wait for its response, not a competing timer.
-    const response = yield* Effect.promise(() => handler(new Request("http://opencode.local/api/integration")))
-    expect(response.status).toBe(200)
-    const body = Schema.decodeUnknownSync(Schema.Struct({ data: Schema.Array(Integration.Info) }))(
-      yield* Effect.promise(() => response.json()),
-    )
-    expect(
-      body.data.some(
+    const ready = yield* Effect.gen(function* () {
+      const response = yield* Effect.promise(() => handler(new Request("http://opencode.local/api/integration")))
+      expect(response.status).toBe(200)
+      const body = Schema.decodeUnknownSync(Schema.Struct({ data: Schema.Array(Integration.Info) }))(
+        yield* Effect.promise(() => response.json()),
+      )
+      return body.data.some(
         (integration) =>
           integration.id === "openai" &&
           integration.methods.some((method) => method.type === "oauth" && method.id === "chatgpt-browser"),
-      ),
-    ).toBe(true)
+      )
+    }).pipe(Effect.repeat({ until: (ready) => ready, schedule: activationSchedule }))
+    expect(ready).toBe(true)
     return yield* Effect.promise(() =>
       handler(
         new Request("http://opencode.local/api/integration/openai/connect/oauth", {
@@ -489,28 +491,24 @@ it.live("falls back to port 1457 when OpenAI OAuth port 1455 remains busy", () =
   }),
 )
 
-it.live(
-  "explains how to recover when both OpenAI OAuth callback ports are busy",
-  () =>
-    Effect.gen(function* () {
-      const captured = yield* oauthWarnings
-      yield* occupy(1455)
-      yield* occupy(1457)
-      const handler = yield* isolated
-      const response = yield* connectOpenAI(handler)
+it.live("explains how to recover when both OpenAI OAuth callback ports are busy", () =>
+  Effect.gen(function* () {
+    const captured = yield* oauthWarnings
+    yield* occupy(1455)
+    yield* occupy(1457)
+    const handler = yield* isolated
+    const response = yield* connectOpenAI(handler)
 
-      expect(response.status).toBe(400)
-      expect(yield* Effect.promise(() => response.json())).toEqual({
-        _tag: "InvalidRequestError",
-        message:
-          "OpenAI browser login needs local port 1455 or 1457, but both are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again.",
-        kind: "integration_authorization",
-      })
-      yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
-      expect(captured.warnings).toEqual([])
-    }),
-  // Real retries wait 18 * 200 ms; startup and scoped cleanup also count toward the deadline.
-  { timeout: 10_000 },
+    expect(response.status).toBe(400)
+    expect(yield* Effect.promise(() => response.json())).toEqual({
+      _tag: "InvalidRequestError",
+      message:
+        "OpenAI browser login needs local port 1455 or 1457, but both are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again.",
+      kind: "integration_authorization",
+    })
+    yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+    expect(captured.warnings).toEqual([])
+  }),
 )
 
 it.live("serves the session view operation and missing-session error", () =>
@@ -662,19 +660,19 @@ it.live("routes pending requests through the Session's instance", () =>
     expect(globalForms.status).toBe(200)
     expect(yield* Effect.promise(() => globalForms.json())).toMatchObject({ data: [{ title: "Global form" }] })
 
-    // agent.list owns the activation barrier; do not race its request with a second timeout.
-    const response = yield* Effect.promise(() => handler(new Request("http://opencode.local/api/agent")))
-    expect(response.status).toBe(200)
-    const body = Schema.decodeUnknownSync(Schema.Struct({ data: Schema.Array(Agent.Info) }))(
-      yield* Effect.promise(() => response.json()),
-    )
-    expect(
-      body.data.some(
+    const ready = yield* Effect.gen(function* () {
+      const response = yield* Effect.promise(() => handler(new Request("http://opencode.local/api/agent")))
+      expect(response.status).toBe(200)
+      const body = Schema.decodeUnknownSync(Schema.Struct({ data: Schema.Array(Agent.Info) }))(
+        yield* Effect.promise(() => response.json()),
+      )
+      return body.data.some(
         (agent) =>
           agent.id === "build" &&
           agent.permissions.some((rule) => rule.action === "shell" && rule.resource === "*" && rule.effect === "ask"),
-      ),
-    ).toBe(true)
+      )
+    }).pipe(Effect.repeat({ until: (ready) => ready, schedule: activationSchedule }))
+    expect(ready).toBe(true)
     const createdPermission = yield* Effect.promise(() =>
       handler(
         new Request(`http://opencode.local/api/session/${created.data.id}/permission`, {

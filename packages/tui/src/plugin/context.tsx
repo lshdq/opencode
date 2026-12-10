@@ -19,7 +19,7 @@ import {
 import path from "path"
 import { stat } from "fs/promises"
 import { fileURLToPath } from "url"
-import type { Page } from "@opencode/plugin/tui/context"
+import type { InlineMathRenderer, Page } from "@opencode/plugin/tui/context"
 import { Host } from "@opencode/plugin/host"
 import { resolveSlots, type Claim } from "./structure"
 import { createStore, produce, reconcile as reconcileStore, unwrap } from "solid-js/store"
@@ -30,7 +30,15 @@ import { useTuiLifecycle } from "../context/runtime"
 import { useClient } from "../context/client"
 import { useData } from "../context/data"
 import { errorMessage } from "../util/error"
-import { createPluginContext, usePluginHost, type Dispose, type RegisteredSlot, type SlotRender } from "./api"
+import {
+  createPluginContext,
+  INLINE_MATH,
+  usePluginHost,
+  type Dispose,
+  type RegisteredSlot,
+  type RegistryKind,
+  type SlotRender,
+} from "./api"
 import { createSourceWatcher } from "./watch"
 import { discoverPluginTargets, localSource, mergePluginTargets } from "./discovery"
 import { createPluginSources } from "./source"
@@ -65,6 +73,8 @@ type Value = {
     readonly resolved: () => ReturnType<typeof resolveSlots<SlotRender>>
   }
   readonly markdown: () => MarkdownOptions["renderBlock"]
+  /** The inline math renderer of the last active plugin that registered one. */
+  readonly inlineMath: () => InlineMathRenderer | undefined
   readonly activate: (id: string) => Promise<boolean>
   readonly deactivate: (id: string) => Promise<boolean>
 }
@@ -79,6 +89,7 @@ type Registration = {
   routes: Record<string, Page>
   slots: Record<string, RegisteredSlot>
   markdown: Record<string, MarkdownCodeBlockRenderer>
+  inlineMath: Record<string, InlineMathRenderer>
   cleanups: Dispose[]
 }
 
@@ -162,10 +173,16 @@ export function PluginProvider(
   const markdown = createMarkdownRenderer(() =>
     Object.values(store.registrations).flatMap((registration) => (registration.active ? [registration.markdown] : [])),
   )
+  const inlineMath = createMemo(() =>
+    Object.values(store.registrations)
+      .flatMap((registration) => (registration.active ? [registration.inlineMath[INLINE_MATH]] : []))
+      .findLast((render) => render !== undefined),
+  )
   const clearContributions = (id: string) => {
     setStore("registrations", id, "routes", reconcileStore({}))
     setStore("registrations", id, "slots", reconcileStore({}))
     setStore("registrations", id, "markdown", reconcileStore({}))
+    setStore("registrations", id, "inlineMath", reconcileStore({}))
   }
 
   const activate = async (id: string) => {
@@ -223,9 +240,9 @@ export function PluginProvider(
       registry: {
         has: (kind, name) => current() && Boolean(store.registrations[id]?.[kind][name]),
         set: (
-          kind: "routes" | "slots" | "markdown",
+          kind: RegistryKind,
           name: string,
-          value: Page | RegisteredSlot | MarkdownCodeBlockRenderer,
+          value: Page | RegisteredSlot | MarkdownCodeBlockRenderer | InlineMathRenderer,
         ) => {
           if (current()) setStore("registrations", id, kind, name, () => value)
         },
@@ -699,6 +716,7 @@ export function PluginProvider(
         route: (id, name) => (store.registrations[id]?.active ? store.registrations[id]?.routes[name]?.render : undefined),
         slots: { register: registerSlot, resolved },
         markdown,
+        inlineMath,
         // Manual dialog toggles join the same chain as reconciles so a
         // toggle mid-reload cannot mix registrations across generations.
         activate: (id) => enqueue(() => activate(id)),
@@ -800,6 +818,7 @@ function toRegistration(item: Desired): Registration {
     routes: {},
     slots: {},
     markdown: {},
+    inlineMath: {},
     cleanups: [],
   }
 }

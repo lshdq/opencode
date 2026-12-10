@@ -10,6 +10,7 @@ import { Flock } from "@opencode/util/flock"
 import { EffectFlock } from "@opencode/util/effect-flock"
 import { Global } from "@opencode/util/global"
 import { RipgrepBinary } from "../src/ripgrep/binary"
+import { VERSION } from "../src/ripgrep/release"
 import { it } from "./lib/effect"
 
 // Concurrent first resolves of the ripgrep binary serialize behind the shared
@@ -17,7 +18,6 @@ import { it } from "./lib/effect"
 // must re-check it instead of starting another download. Do not manufacture a
 // release ZIP here: the production path now requires the upstream pinned hash.
 
-const VERSION = "15.1.0"
 const PLATFORM = {
   "arm64-win32": "aarch64-pc-windows-msvc",
   "ia32-win32": "i686-pc-windows-msvc",
@@ -115,7 +115,7 @@ describe.skipIf(!ripgrepPlatform || !shell)("ripgrep binary install lock", () =>
           install(root, Buffer.from("unverified"), state, acquiring),
         ], { concurrency: "unbounded" }).pipe(Effect.forkChild)
         yield* Deferred.await(ready).pipe(Effect.timeout("5 seconds"))
-        const target = path.join(root, "cache", "bin", "rg.exe")
+        const target = path.join(root, "cache", "bin", "ripgrep", VERSION, "rg.exe")
         yield* Effect.promise(async () => {
           await fs.mkdir(path.dirname(target), { recursive: true })
           await fs.writeFile(target, "real ripgrep fixture")
@@ -148,7 +148,8 @@ describe.skipIf(!ripgrepPlatform || !shell)("ripgrep binary install lock", () =>
         const result = yield* install(root, archive, state).pipe(Effect.exit)
         expect(result).toMatchObject({ _tag: "Failure" })
         expect(state.downloads).toBe(1)
-        expect(yield* Effect.promise(() => Bun.file(path.join(root, "cache", "bin", "rg.exe")).exists())).toBe(false)
+        const target = path.join(root, "cache", "bin", "ripgrep", VERSION, "rg.exe")
+        expect(yield* Effect.promise(() => Bun.file(target).exists())).toBe(false)
       } finally {
         process.env.PATH = savedPath
         yield* Effect.promise(() => fs.rm(root, { recursive: true, force: true }))
