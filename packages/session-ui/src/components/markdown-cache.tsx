@@ -40,8 +40,7 @@ const waiters = new Map<
 const workerIds = new Map<number, number>()
 
 // A private instance keeps this hook set separate from other DOMPurify users.
-const purifier =
-  typeof window !== "undefined" ? DOMPurify(window as unknown as Parameters<typeof DOMPurify>[0]) : DOMPurify
+const purifier = typeof window !== "undefined" ? DOMPurify(window) : DOMPurify
 
 const rendered = typeof window !== "undefined" ? DOMPurify(window) : DOMPurify
 

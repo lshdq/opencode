@@ -15,6 +15,27 @@ const server = "local\nhttp://localhost:4096" as ServerConnection.Key
 
 const session = { id: "session-1", title: "Test session", location: { directory: "/project" } }
 
+const connected: Extract<OpenCodeEvent, { type: "server.connected" }> = {
+  id: "connected",
+  type: "server.connected",
+  data: {},
+}
+
+type ExecutionEvent = Extract<
+  OpenCodeEvent,
+  { type: "session.execution.started" | "session.execution.succeeded" | "session.execution.failed" }
+>
+
+function executionEvent(type: ExecutionEvent["type"], id: string, sessionID: string): ExecutionEvent {
+  const durable: ExecutionEvent["durable"] = { aggregateID: sessionID, seq: 1, version: 1 }
+
+  if (type === "session.execution.failed") {
+    return { type, id, created: 0, durable, data: { sessionID, error: { type: "api", message: "failed" } } }
+  }
+
+  return { type, id, created: 0, durable, data: { sessionID } }
+}
+
 const alerts: string[] = []
 
 const sounds: string[] = []
@@ -290,10 +311,7 @@ test.each([
   const preferencesLoaded = Promise.withResolvers<void>()
 
   const emit = (id: string) =>
-    listeners.forEach((listener) =>
-      // SAFETY: the notification state reads only the type, id and session of execution events.
-      listener({ type, id, data: { sessionID: session.id, error: { type: "api", message: "failed" } } } as never),
-    )
+    listeners.forEach((listener) => listener(executionEvent(type, id, session.id)))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -343,14 +361,9 @@ test("evicts processed terminal markers without evicting active notification sta
   tabs.store = [{ type: "session", server, sessionId: "another-session" }]
   const sessions = new Map<string, typeof session>()
   const listeners = new Array<(event: OpenCodeEvent) => void>()
+
   const emit = (id: string, sessionID: string) =>
-    listeners.forEach((listener) =>
-      listener({
-        type: "session.execution.failed",
-        id,
-        data: { sessionID, error: { type: "api", message: "failed" } },
-      } as never),
-    )
+    listeners.forEach((listener) => listener(executionEvent("session.execution.failed", id, sessionID)))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -396,14 +409,9 @@ test("defers a root completion notification until its child session is idle", as
   const child = { ...session, id: "child-session", parentID: session.id }
   const statuses = new Map([[child.id, "running"]])
   const listeners = new Array<(event: OpenCodeEvent) => void>()
+
   const emit = (id: string, sessionID: string) =>
-    listeners.forEach((listener) =>
-      listener({
-        type: "session.execution.succeeded",
-        id,
-        data: { sessionID },
-      } as never),
-    )
+    listeners.forEach((listener) => listener(executionEvent("session.execution.succeeded", id, sessionID)))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -472,6 +480,7 @@ test("defers a root completion notification until its background shell exits", a
   emit({
     type: "shell.created",
     id: "shell-created",
+    created: 0,
     location: { directory: "/project" },
     data: {
       info: {
@@ -485,17 +494,18 @@ test("defers a root completion notification until its background shell exits", a
         time: { started: 1 },
       },
     },
-  } as never)
-  emit({ type: "session.execution.succeeded", id: "root-complete", data: { sessionID: session.id } } as never)
+  })
+  emit(executionEvent("session.execution.succeeded", "root-complete", session.id))
   await Promise.resolve()
   expect(alerts).toEqual([])
 
   emit({
     type: "shell.exited",
     id: "shell-exited",
+    created: 0,
     location: { directory: "/project" },
     data: { id: shellID, status: "exited", exit: 0 },
-  } as never)
+  })
   await Promise.resolve()
   await Promise.resolve()
   expect(alerts).toEqual(["notification.session.responseReady.title"])
@@ -503,9 +513,10 @@ test("defers a root completion notification until its background shell exits", a
   emit({
     type: "shell.exited",
     id: "shell-exited-again",
+    created: 0,
     location: { directory: "/project" },
     data: { id: shellID, status: "exited", exit: 0 },
-  } as never)
+  })
   await Promise.resolve()
   expect(alerts).toEqual(["notification.session.responseReady.title"])
   dispose()
@@ -520,9 +531,9 @@ test("hydrates nested descendants before settling a root completion", async () =
   const sessions = new Map([[root.id, root]])
   const statuses = new Map([[grandchild.id, "running"]])
   const listeners = new Array<(event: OpenCodeEvent) => void>()
+
   const emit = (id: string, sessionID: string) => {
-    // SAFETY: the notification state reads only the type, id and session of execution events.
-    const event = { type: "session.execution.succeeded", id, data: { sessionID } } as never
+    const event = executionEvent("session.execution.succeeded", id, sessionID)
     listeners.forEach((listener) => listener(event))
   }
 
@@ -547,6 +558,7 @@ test("hydrates nested descendants before settling a root completion", async () =
           status: (id: string) => statuses.get(id),
           sync: async (id: string) => {
             if (id === root.id) sessions.set(child.id, child)
+
             if (id === child.id) sessions.set(grandchild.id, grandchild)
           },
           invalidate: () => {},
@@ -591,6 +603,7 @@ test("reconnect hydrates pre-existing shells before root completion", async () =
   alerts.length = 0
   tabs.store = [{ type: "session", server, sessionId: session.id }]
   const listeners = new Array<(event: OpenCodeEvent) => void>()
+
   const shell = {
     id: "pre-existing-shell",
     status: "running",
@@ -602,12 +615,10 @@ test("reconnect hydrates pre-existing shells before root completion", async () =
     time: { started: 1 },
     location: { directory: "/project" },
   }
+
   let shellAvailable = true
   let cachedShell: typeof shell | undefined
-  const emit = (event: unknown) => {
-    // SAFETY: each fixture below includes the fields consumed by the notification event listener.
-    listeners.forEach((listener) => listener(event as OpenCodeEvent))
-  }
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -637,7 +648,7 @@ test("reconnect hydrates pre-existing shells before root completion", async () =
     return dispose
   })
 
-  emit({ type: "server.connected" })
+  emit(connected)
   await Promise.resolve()
   await Promise.resolve()
   await Promise.resolve()
@@ -651,7 +662,7 @@ test("reconnect hydrates pre-existing shells before root completion", async () =
   await Promise.resolve()
   await Promise.resolve()
 
-  emit({ type: "session.execution.succeeded", id: "reconnect-root-complete", data: { sessionID: session.id } })
+  emit(executionEvent("session.execution.succeeded", "reconnect-root-complete", session.id))
   await Promise.resolve()
   await Promise.resolve()
   expect(alerts).toEqual([])
@@ -661,6 +672,7 @@ test("reconnect hydrates pre-existing shells before root completion", async () =
   emit({
     type: "shell.exited",
     id: "pre-existing-shell-exited",
+    created: 0,
     location: { directory: "/project" },
     data: { id: shell.id, status: "exited", exit: 0 },
   })
@@ -685,7 +697,7 @@ test("reuses successful hydration while a deferred completion settles", async ()
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   const shellID = "cached-shell"
   let sessionSyncs = 0
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -719,6 +731,7 @@ test("reuses successful hydration while a deferred completion settles", async ()
   emit({
     type: "shell.created",
     id: "cached-shell-created",
+    created: 0,
     location: { directory: "/project" },
     data: {
       info: {
@@ -732,26 +745,23 @@ test("reuses successful hydration while a deferred completion settles", async ()
         time: { started: 1 },
       },
     },
-  } as never)
-  emit({ type: "session.execution.succeeded", id: "cached-root-complete", data: { sessionID: session.id } } as never)
+  })
+  emit(executionEvent("session.execution.succeeded", "cached-root-complete", session.id))
   await waitFor(() => sessionSyncs === 1, "initial session hydration")
   expect(alerts).toEqual([])
 
   emit({
     type: "shell.exited",
     id: "cached-shell-exited",
+    created: 0,
     location: { directory: "/project" },
     data: { id: shellID, status: "exited", exit: 0 },
-  } as never)
+  })
   await waitFor(() => alerts.length === 1, "deferred completion notification")
   expect(sessionSyncs).toBe(1)
 
-  emit({ type: "session.execution.started", id: "cached-root-started", data: { sessionID: session.id } } as never)
-  emit({
-    type: "session.execution.succeeded",
-    id: "cached-root-complete-again",
-    data: { sessionID: session.id },
-  } as never)
+  emit(executionEvent("session.execution.started", "cached-root-started", session.id))
+  emit(executionEvent("session.execution.succeeded", "cached-root-complete-again", session.id))
   await waitFor(() => alerts.length === 2, "notification after a new execution")
   expect(sessionSyncs).toBe(2)
   dispose()
@@ -765,12 +775,14 @@ test("does not let stale completion hydration replace a newer deferred execution
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   const notificationIDs: string[] = []
   let releaseOldHydration = () => {}
+
   const oldHydration = new Promise<void>((resolve) => {
     releaseOldHydration = resolve
   })
+
   let syncCalls = 0
   let newCompletionChecked = false
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -791,10 +803,12 @@ test("does not let stale completion hydration replace a newer deferred execution
           root: (id: string) => (id === child.id ? session.id : id),
           status: (id: string) => {
             if (id === child.id) newCompletionChecked = true
+
             return statuses.get(id)
           },
           sync: async () => {
             syncCalls++
+
             if (syncCalls === 1) await oldHydration
           },
           invalidate: () => {},
@@ -803,6 +817,7 @@ test("does not let stale completion hydration replace a newer deferred execution
       coordinator: {
         system: async (id: string, fn: () => Promise<void>) => {
           notificationIDs.push(id)
+
           return fn()
         },
       },
@@ -811,16 +826,16 @@ test("does not let stale completion hydration replace a newer deferred execution
     return dispose
   })
 
-  emit({ type: "session.execution.succeeded", id: "old-complete", data: { sessionID: session.id } })
+  emit(executionEvent("session.execution.succeeded", "old-complete", session.id))
   await waitFor(() => syncCalls === 1, "old completion hydration")
 
-  emit({ type: "session.execution.started", id: "new-started", data: { sessionID: session.id } })
-  emit({ type: "session.execution.succeeded", id: "new-complete", data: { sessionID: session.id } })
+  emit(executionEvent("session.execution.started", "new-started", session.id))
+  emit(executionEvent("session.execution.succeeded", "new-complete", session.id))
   await waitFor(() => newCompletionChecked, "new completion background check")
 
   releaseOldHydration()
   statuses.delete(child.id)
-  emit({ type: "session.execution.succeeded", id: "child-complete", data: { sessionID: child.id } })
+  emit(executionEvent("session.execution.succeeded", "child-complete", child.id))
   await waitFor(() => notificationIDs.length === 1, "new completion notification")
   expect(notificationIDs).toEqual([`${server}\0new-complete`])
   dispose()
@@ -833,8 +848,9 @@ test("keeps incomplete completion hydration bounded", async () => {
   const releases: Array<() => void> = []
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   let syncCalls = 0
+
   const emit = (id: string, sessionID: string) =>
-    listeners.forEach((listener) => listener({ type: "session.execution.succeeded", id, data: { sessionID } } as never))
+    listeners.forEach((listener) => listener(executionEvent("session.execution.succeeded", id, sessionID)))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -869,6 +885,7 @@ test("keeps incomplete completion hydration bounded", async () => {
   for (let index = 0; index < 257; index++) {
     const sessionID = `pending-${index}`
     sessions.set(sessionID, { ...session, id: sessionID })
+
     if (index < 256) emit(`completion-${index}`, sessionID)
   }
 
@@ -889,10 +906,12 @@ test("flushes deferred completion after reconnecting clears", async () => {
   let reconnectSyncs = 0
   let blockSync = false
   let releaseSync = () => {}
+
   const reconnectHydration = new Promise<void>((resolve) => {
     releaseSync = resolve
   })
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -911,6 +930,7 @@ test("flushes deferred completion after reconnecting clears", async () => {
         shell: {
           sync: async () => {
             reconnectSyncs++
+
             if (blockSync) await reconnectHydration
           },
           invalidate: () => {},
@@ -925,6 +945,7 @@ test("flushes deferred completion after reconnecting clears", async () => {
   emit({
     type: "shell.created",
     id: "reconnecting-shell-created",
+    created: 0,
     location: { directory: "/project" },
     data: {
       info: {
@@ -938,24 +959,21 @@ test("flushes deferred completion after reconnecting clears", async () => {
         time: { started: 1 },
       },
     },
-  } as never)
-  emit({
-    type: "session.execution.succeeded",
-    id: "reconnecting-root-complete",
-    data: { sessionID: session.id },
-  } as never)
+  })
+  emit(executionEvent("session.execution.succeeded", "reconnecting-root-complete", session.id))
   await waitFor(() => reconnectSyncs === 1, "initial shell hydration")
   expect(alerts).toEqual([])
 
   blockSync = true
-  emit({ type: "server.connected" })
+  emit(connected)
   await waitFor(() => reconnectSyncs >= 2, "reconnect hydration")
   emit({
     type: "shell.exited",
     id: "reconnecting-shell-exited",
+    created: 0,
     location: { directory: "/project" },
     data: { id: shellID, status: "exited", exit: 0 },
-  } as never)
+  })
   expect(alerts).toEqual([])
 
   releaseSync()
@@ -968,12 +986,14 @@ test("reconciles a completion that settles after reconnect flushes", async () =>
   tabs.store = [{ type: "session", server, sessionId: session.id }]
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   let releaseInitialHydration = () => {}
+
   const initialHydration = new Promise<void>((resolve) => {
     releaseInitialHydration = resolve
   })
+
   let staleHydrationSettled = false
   let syncs = 0
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -994,6 +1014,7 @@ test("reconciles a completion that settles after reconnect flushes", async () =>
           root: (id: string) => id,
           sync: async () => {
             syncs++
+
             if (syncs === 1) {
               await initialHydration
               staleHydrationSettled = true
@@ -1009,9 +1030,9 @@ test("reconciles a completion that settles after reconnect flushes", async () =>
     return dispose
   })
 
-  emit({ type: "session.execution.succeeded", id: "late-settlement-complete", data: { sessionID: session.id } })
+  emit(executionEvent("session.execution.succeeded", "late-settlement-complete", session.id))
   await waitFor(() => syncs === 1, "initial completion hydration")
-  emit({ type: "server.connected" })
+  emit(connected)
   await waitFor(() => syncs === 2, "reconnect hydration")
   await waitFor(() => alerts.length === 1, "reconnect completion notification")
   expect(alerts).toEqual(["notification.session.responseReady.title"])
@@ -1027,24 +1048,32 @@ test("drops deferred hydration that settles after a reconnect deadline", async (
   tabs.store = [{ type: "session", server, sessionId: session.id }]
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   let releaseInitialHydration = () => {}
+
   const initialHydration = new Promise<void>((resolve) => {
     releaseInitialHydration = resolve
   })
+
   let resolveInitialStarted = () => {}
+
   const initialStarted = new Promise<void>((resolve) => {
     resolveInitialStarted = resolve
   })
+
   let resolveReconnectStarted = () => {}
+
   const reconnectStarted = new Promise<void>((resolve) => {
     resolveReconnectStarted = resolve
   })
+
   let resolveTimeoutRecoveryStarted = () => {}
+
   const timeoutRecoveryStarted = new Promise<void>((resolve) => {
     resolveTimeoutRecoveryStarted = resolve
   })
+
   let syncs = 0
   let staleHydrationSettled = false
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -1066,16 +1095,20 @@ test("drops deferred hydration that settles after a reconnect deadline", async (
           root: (id: string) => id,
           sync: async () => {
             syncs++
+
             if (syncs === 1) {
               resolveInitialStarted()
               await initialHydration
               staleHydrationSettled = true
+
               return
             }
+
             if (syncs === 2) {
               resolveReconnectStarted()
               await new Promise<void>(() => {})
             }
+
             resolveTimeoutRecoveryStarted()
             await new Promise<void>(() => {})
           },
@@ -1088,11 +1121,11 @@ test("drops deferred hydration that settles after a reconnect deadline", async (
   })
 
   try {
-    emit({ type: "session.execution.succeeded", id: "deadline-old-complete", data: { sessionID: session.id } })
+    emit(executionEvent("session.execution.succeeded", "deadline-old-complete", session.id))
     await initialStarted
 
     vi.useFakeTimers()
-    emit({ type: "server.connected" })
+    emit(connected)
     await reconnectStarted
     vi.advanceTimersToNextTimer()
     vi.useRealTimers()
@@ -1114,11 +1147,14 @@ test("uses the active-session snapshot over cached idle state during reconnect",
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   const notificationIDs: string[] = []
   let releaseActive = () => {}
+
   let activeCalls = 0
+
   const active = new Promise<Record<string, { type: "running" }>>((resolve) => {
     releaseActive = () => resolve({ [session.id]: { type: "running" } })
   })
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -1128,6 +1164,7 @@ test("uses the active-session snapshot over cached idle state during reconnect",
           session: {
             active: async () => {
               activeCalls++
+
               return active
             },
           },
@@ -1152,6 +1189,7 @@ test("uses the active-session snapshot over cached idle state during reconnect",
       coordinator: {
         system: async (id: string, fn: () => Promise<void>) => {
           notificationIDs.push(id)
+
           return fn()
         },
       },
@@ -1160,12 +1198,12 @@ test("uses the active-session snapshot over cached idle state during reconnect",
     return dispose
   })
 
-  emit({ type: "session.execution.succeeded", id: "cached-idle-complete", data: { sessionID: session.id } })
-  emit({ type: "server.connected" })
+  emit(executionEvent("session.execution.succeeded", "cached-idle-complete", session.id))
+  emit(connected)
   await waitFor(() => activeCalls === 1, "active-session snapshot")
   expect(alerts).toEqual([])
 
-  emit({ type: "session.execution.succeeded", id: "post-reconnect-complete", data: { sessionID: session.id } })
+  emit(executionEvent("session.execution.succeeded", "post-reconnect-complete", session.id))
   releaseActive()
   await waitFor(() => notificationIDs.length === 1, "post-reconnect completion notification")
   expect(notificationIDs).toEqual([`${server}\0post-reconnect-complete`])
@@ -1179,7 +1217,7 @@ test("resets a stale terminal marker when reconnect sees a new active execution"
   const notificationIDs: string[] = []
   let activeCalls = 0
   let activeSnapshot = false
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -1189,6 +1227,7 @@ test("resets a stale terminal marker when reconnect sees a new active execution"
           session: {
             active: async () => {
               activeCalls++
+
               return activeSnapshot ? { [session.id]: { type: "running" } } : {}
             },
           },
@@ -1212,6 +1251,7 @@ test("resets a stale terminal marker when reconnect sees a new active execution"
       coordinator: {
         system: async (id: string, fn: () => Promise<void>) => {
           notificationIDs.push(id)
+
           return fn()
         },
       },
@@ -1220,18 +1260,19 @@ test("resets a stale terminal marker when reconnect sees a new active execution"
     return dispose
   })
 
-  emit({ type: "session.execution.succeeded", id: "old-complete", data: { sessionID: session.id } })
+  emit(executionEvent("session.execution.succeeded", "old-complete", session.id))
   await waitFor(() => notificationIDs.length === 1, "old completion notification")
   expect(notificationIDs).toEqual([`${server}\0old-complete`])
 
   activeSnapshot = true
-  emit({ type: "server.connected" })
+  emit(connected)
   await waitFor(() => activeCalls === 1, "reconnect active-session snapshot")
+
   for (let index = 0; index < 12; index++) await Promise.resolve()
 
-  emit({ type: "session.execution.succeeded", id: "new-complete", data: { sessionID: session.id } })
+  emit(executionEvent("session.execution.succeeded", "new-complete", session.id))
   await waitFor(() => notificationIDs.length === 2, "new completion notification")
-  emit({ type: "session.execution.succeeded", id: "new-complete", data: { sessionID: session.id } })
+  emit(executionEvent("session.execution.succeeded", "new-complete", session.id))
   await Promise.resolve()
   expect(notificationIDs).toEqual([`${server}\0old-complete`, `${server}\0new-complete`])
   dispose()
@@ -1243,7 +1284,7 @@ test("uses the current running status when a started event is missed", async () 
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   const notificationIDs: string[] = []
   let status: "idle" | "running" = "idle"
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -1268,6 +1309,7 @@ test("uses the current running status when a started event is missed", async () 
       coordinator: {
         system: async (id: string, fn: () => Promise<void>) => {
           notificationIDs.push(id)
+
           return fn()
         },
       },
@@ -1276,11 +1318,11 @@ test("uses the current running status when a started event is missed", async () 
     return dispose
   })
 
-  emit({ type: "session.execution.succeeded", id: "old-complete", data: { sessionID: session.id } })
+  emit(executionEvent("session.execution.succeeded", "old-complete", session.id))
   await waitFor(() => notificationIDs.length === 1, "old completion notification")
 
   status = "running"
-  emit({ type: "session.execution.succeeded", id: "new-complete", data: { sessionID: session.id } })
+  emit(executionEvent("session.execution.succeeded", "new-complete", session.id))
   await waitFor(() => notificationIDs.length === 2, "new completion after missed started event")
   expect(notificationIDs).toEqual([`${server}\0old-complete`, `${server}\0new-complete`])
   dispose()
@@ -1292,13 +1334,12 @@ test("recovers a root completion after lifecycle queue overflow", async () => {
   const root = { ...session, time: { created: 1, idle: 2 } }
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   let releaseHydration = () => {}
+
   const hydration = new Promise<void>((resolve) => {
     releaseHydration = resolve
   })
-  const emit = (event: unknown) => {
-    // SAFETY: each fixture below includes the fields consumed by the notification event listener.
-    listeners.forEach((listener) => listener(event as OpenCodeEvent))
-  }
+
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -1327,15 +1368,13 @@ test("recovers a root completion after lifecycle queue overflow", async () => {
     return dispose
   })
 
-  emit({ type: "server.connected" })
-  emit({ type: "session.execution.succeeded", id: "overflow-root-complete", data: { sessionID: root.id } })
+  emit(connected)
+  emit(executionEvent("session.execution.succeeded", "overflow-root-complete", root.id))
+
   for (let index = 0; index <= 1024; index++) {
-    emit({
-      type: "session.execution.succeeded",
-      id: `overflow-${index}`,
-      data: { sessionID: `overflow-session-${index}` },
-    })
+    emit(executionEvent("session.execution.succeeded", `overflow-${index}`, `overflow-session-${index}`))
   }
+
   expect(alerts).toEqual([])
 
   releaseHydration()
@@ -1359,25 +1398,31 @@ test("recovers a root completion after lifecycle queue overflow", async () => {
 test("recovers an online root completion after pending terminal marker overflow", async () => {
   alerts.length = 0
   tabs.store = [{ type: "session", server, sessionId: session.id }]
-  const root = { ...session, time: { idle: undefined as number | undefined } }
+  const root: typeof session & { time: { idle: number | undefined } } = { ...session, time: { idle: undefined } }
+
   const pendingSessions = Array.from({ length: 256 }, (_, index) => ({
     ...session,
     id: `online-overflow-${index}`,
     time: { idle: 1 },
   }))
+
   const sessions = [root, ...pendingSessions]
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   const notificationIDs: string[] = []
   let pendingHydrationCalls = 0
   let releasePendingHydration = () => {}
+
   let releaseRootHydration = () => {}
+
   const pendingHydration = new Promise<void>((resolve) => {
     releasePendingHydration = resolve
   })
+
   const rootHydration = new Promise<void>((resolve) => {
     releaseRootHydration = resolve
   })
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -1409,6 +1454,7 @@ test("recovers an online root completion after pending terminal marker overflow"
       coordinator: {
         system: async (id: string, fn: () => Promise<void>) => {
           notificationIDs.push(id)
+
           return fn()
         },
       },
@@ -1418,19 +1464,15 @@ test("recovers an online root completion after pending terminal marker overflow"
   })
 
   pendingSessions.forEach((pending) =>
-    emit({ type: "session.execution.succeeded", id: `${pending.id}-complete`, data: { sessionID: pending.id } }),
+    emit(executionEvent("session.execution.succeeded", `${pending.id}-complete`, pending.id)),
   )
   await waitFor(() => pendingHydrationCalls === 256, "online pending marker hydration")
 
-  emit({ type: "session.execution.succeeded", id: "online-overflow-root-complete", data: { sessionID: root.id } })
+  emit(executionEvent("session.execution.succeeded", "online-overflow-root-complete", root.id))
   expect(alerts).toEqual([])
 
-  emit({ type: "session.execution.started", id: "online-overflow-root-started-again", data: { sessionID: root.id } })
-  emit({
-    type: "session.execution.succeeded",
-    id: "online-overflow-root-complete-again",
-    data: { sessionID: root.id },
-  })
+  emit(executionEvent("session.execution.started", "online-overflow-root-started-again", root.id))
+  emit(executionEvent("session.execution.succeeded", "online-overflow-root-complete-again", root.id))
 
   root.time.idle = 2
   releasePendingHydration()
@@ -1445,10 +1487,12 @@ test("restores overflow recovery state when reconnect supersedes hydration", asy
   alerts.length = 0
   tabs.store = [{ type: "session", server, sessionId: session.id }]
   const root = { ...session, time: { idle: 2 } }
+
   const pendingSessions = Array.from({ length: 256 }, (_, index) => ({
     ...session,
     id: `superseded-overflow-${index}`,
   }))
+
   const sessions = [root, ...pendingSessions]
   const statuses = new Set(pendingSessions.map((item) => item.id))
   const listeners = new Array<(event: OpenCodeEvent) => void>()
@@ -1457,14 +1501,18 @@ test("restores overflow recovery state when reconnect supersedes hydration", asy
   let pendingHydrationCalls = 0
   let pendingHydrationCompleted = 0
   let releasePendingHydration = () => {}
+
   const pendingHydration = new Promise<void>((resolve) => {
     releasePendingHydration = resolve
   })
+
   let releaseRootHydration = () => {}
+
   const rootHydration = new Promise<void>((resolve) => {
     releaseRootHydration = resolve
   })
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -1490,9 +1538,12 @@ test("restores overflow recovery state when reconnect supersedes hydration", asy
               pendingHydrationCalls++
               await pendingHydration
               pendingHydrationCompleted++
+
               return
             }
+
             rootSyncs++
+
             if (rootSyncs === 1) await rootHydration
           },
           invalidate: () => {},
@@ -1501,6 +1552,7 @@ test("restores overflow recovery state when reconnect supersedes hydration", asy
       coordinator: {
         system: async (id: string, fn: () => Promise<void>) => {
           notificationIDs.push(id)
+
           return fn()
         },
       },
@@ -1511,17 +1563,17 @@ test("restores overflow recovery state when reconnect supersedes hydration", asy
 
   try {
     pendingSessions.forEach((pending) =>
-      emit({ type: "session.execution.succeeded", id: `${pending.id}-complete`, data: { sessionID: pending.id } }),
+      emit(executionEvent("session.execution.succeeded", `${pending.id}-complete`, pending.id)),
     )
     await waitFor(() => pendingHydrationCalls === 256, "overflow marker hydration setup")
 
-    emit({ type: "session.execution.succeeded", id: "superseded-root-complete", data: { sessionID: root.id } })
+    emit(executionEvent("session.execution.succeeded", "superseded-root-complete", root.id))
     await waitFor(() => rootSyncs === 1, "overflow recovery hydration")
 
     statuses.clear()
     releasePendingHydration()
     await waitFor(() => pendingHydrationCompleted === 256, "settled overflow markers")
-    emit({ type: "server.connected" })
+    emit(connected)
     releaseRootHydration()
     await waitFor(() => rootSyncs >= 2, "reconnect hydration")
     await waitFor(() => notificationIDs.length === 1, "recovered completion after reconnect")
@@ -1539,7 +1591,7 @@ test("recovers a deferred completion after a transient hydration failure", async
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   const notificationIDs: string[] = []
   let syncCalls = 0
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -1560,6 +1612,7 @@ test("recovers a deferred completion after a transient hydration failure", async
           root: (id: string) => id,
           sync: async () => {
             syncCalls++
+
             if (syncCalls === 1) throw new Error("temporary hydration failure")
           },
           invalidate: () => {},
@@ -1568,6 +1621,7 @@ test("recovers a deferred completion after a transient hydration failure", async
       coordinator: {
         system: async (id: string, fn: () => Promise<void>) => {
           notificationIDs.push(id)
+
           return fn()
         },
       },
@@ -1577,7 +1631,7 @@ test("recovers a deferred completion after a transient hydration failure", async
   })
 
   try {
-    emit({ type: "session.execution.succeeded", id: "transient-hydration-complete", data: { sessionID: session.id } })
+    emit(executionEvent("session.execution.succeeded", "transient-hydration-complete", session.id))
     await waitFor(() => syncCalls === 1, "initial failed hydration")
     await Promise.resolve()
     expect(notificationIDs).toEqual([])
@@ -1595,11 +1649,13 @@ test("backs off failed online overflow recovery until reconnect", async () => {
   alerts.length = 0
   tabs.store = [{ type: "session", server, sessionId: session.id }]
   const root = { ...session, time: { idle: 2 } }
+
   const pendingSessions = Array.from({ length: 256 }, (_, index) => ({
     ...session,
     id: `failed-overflow-${index}`,
     time: { idle: 1 },
   }))
+
   const sessions = [root, ...pendingSessions]
   const listeners = new Array<(event: OpenCodeEvent) => void>()
   const notificationIDs: string[] = []
@@ -1607,10 +1663,12 @@ test("backs off failed online overflow recovery until reconnect", async () => {
   let pendingHydrationCalls = 0
   let allowPendingHydration = false
   let releasePendingHydration = () => {}
+
   const pendingHydration = new Promise<void>((resolve) => {
     releasePendingHydration = resolve
   })
-  const emit = (event: unknown) => listeners.forEach((listener) => listener(event as OpenCodeEvent))
+
+  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener(event))
 
   const dispose = createRoot((dispose) => {
     createState({
@@ -1633,11 +1691,14 @@ test("backs off failed online overflow recovery until reconnect", async () => {
           sync: async (id: string) => {
             if (id === root.id) {
               rootSyncs++
+
               if (rootSyncs === 1) throw new Error("offline")
+
               return
             }
 
             pendingHydrationCalls++
+
             if (!allowPendingHydration) await pendingHydration
           },
         },
@@ -1645,6 +1706,7 @@ test("backs off failed online overflow recovery until reconnect", async () => {
       coordinator: {
         system: async (id: string, fn: () => Promise<void>) => {
           notificationIDs.push(id)
+
           return fn()
         },
       },
@@ -1654,11 +1716,11 @@ test("backs off failed online overflow recovery until reconnect", async () => {
   })
 
   pendingSessions.forEach((pending) =>
-    emit({ type: "session.execution.succeeded", id: `${pending.id}-complete`, data: { sessionID: pending.id } }),
+    emit(executionEvent("session.execution.succeeded", `${pending.id}-complete`, pending.id)),
   )
   await waitFor(() => pendingHydrationCalls === 256, "failed recovery pending hydration")
 
-  emit({ type: "session.execution.succeeded", id: "failed-overflow-root-complete", data: { sessionID: root.id } })
+  emit(executionEvent("session.execution.succeeded", "failed-overflow-root-complete", root.id))
   await waitFor(() => rootSyncs === 1, "failed online recovery hydration")
   await new Promise((resolve) => setTimeout(resolve, 0))
   expect(rootSyncs).toBe(1)
@@ -1668,7 +1730,7 @@ test("backs off failed online overflow recovery until reconnect", async () => {
   allowPendingHydration = true
   releasePendingHydration()
   await new Promise((resolve) => setTimeout(resolve, 0))
-  emit({ type: "server.connected" })
+  emit(connected)
   await waitFor(() => notificationIDs.length === 1, "recovery after reconnect")
   expect(notificationIDs).toEqual([`${server}\0failed-overflow-root-complete`])
   expect(alerts).toEqual(["notification.session.responseReady.title"])

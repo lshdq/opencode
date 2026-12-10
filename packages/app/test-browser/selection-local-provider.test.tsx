@@ -1,11 +1,12 @@
 import { expect, mock, test } from "bun:test"
-import { createMemoryHistory, MemoryRouter, Route } from "@solidjs/router"
-import { createComponent, createContext, createSignal, useContext } from "solid-js"
+import { createMemoryHistory, MemoryRouter, Route, useSearchParams } from "@solidjs/router"
+import { createComponent, createContext, createSignal, Show, useContext } from "solid-js"
 import { render } from "solid-js/web"
+import type { ModelKey } from "@/providers/models/selection"
 
 type Agent = { name: string; mode: "primary"; hidden: boolean; native?: boolean }
 
-let agentCatalog = () => [] as Agent[]
+let agentCatalog: () => Agent[] = () => []
 
 mock.module("@opencode/ui/context", () => ({
   createSimpleContext<T, Props extends Record<string, unknown>>(input: {
@@ -99,6 +100,8 @@ mock.module("@/providers/models/models", () => ({
       recent: { list: () => [], push: () => {} },
       favorite: { list: () => [], toggle: () => {} },
       variant: { get: () => undefined, set: () => {} },
+      standard: (key: ModelKey) => ({ providerID: key.providerID, modelID: key.modelID }),
+      speed: { remembered: (key: ModelKey) => key },
       find: (key: { providerID: string; modelID: string }) =>
         key.providerID === provider.id && key.modelID === model.id ? model : undefined,
       list: () => [model],
@@ -121,6 +124,7 @@ mock.module("@/providers/models/configured", () => ({
 }))
 
 const { LocalProvider, useLocal } = await import("@/providers/models/selection")
+
 const { PlatformProvider } = await import("@/runtime/platform/platform")
 
 test("LocalProvider follows refreshed draft catalogs, preserves manual selection, and resets on a new draft", async () => {
@@ -128,16 +132,19 @@ test("LocalProvider follows refreshed draft catalogs, preserves manual selection
     { name: "build", mode: "primary", hidden: false },
     { name: "reviewer", mode: "primary", hidden: false },
   ])
+
   agentCatalog = agents
   const history = createMemoryHistory()
   history.set({ value: "/new-session?draftId=draft-one", replace: true, scroll: false })
   let local!: ReturnType<typeof useLocal>
+
   const platform = {
     platform: "web" as const,
     openExternal() {},
     restart: async () => {},
     notify: async () => {},
   }
+
   const dispose = render(
     () =>
       createComponent(PlatformProvider, {
@@ -148,14 +155,24 @@ test("LocalProvider follows refreshed draft catalogs, preserves manual selection
             get children() {
               return createComponent(Route, {
                 path: "/new-session",
-                component: () =>
-                  createComponent(LocalProvider, {
-                    get children() {
-                      local = useLocal()
+                component: () => {
+                  const [search] = useSearchParams<{ draftId?: string }>()
 
-                      return document.createElement("div")
+                  return createComponent(Show, {
+                    get when() {
+                      return search.draftId
                     },
-                  }),
+                    keyed: true,
+                    children: (_draftId) =>
+                      createComponent(LocalProvider, {
+                        get children() {
+                          local = useLocal()
+
+                          return document.createElement("div")
+                        },
+                      }),
+                  })
+                },
               })
             },
           })

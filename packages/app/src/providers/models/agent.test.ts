@@ -31,6 +31,7 @@ test.each(rows)("resolveAgent uses $name", (row) => {
 
 test("resolveDraftAgent follows the catalog first agent for an untouched draft", () => {
   const initial = resolveDraftAgent([{ name: "build" }, { name: "reviewer" }], "draft")
+
   const refreshed = resolveDraftAgent(
     [{ name: "reviewer" }, { name: "build" }],
     "draft",
@@ -44,6 +45,7 @@ test("resolveDraftAgent follows the catalog first agent for an untouched draft",
 test("resolveDraftAgent keeps a manual selection across catalog refreshes", () => {
   const selection = { draftID: "draft", name: "build" }
   const unavailable = resolveDraftAgent([], "draft", selection)
+
   const refreshed = resolveDraftAgent(
     [{ name: "reviewer" }, { name: "build" }],
     "draft",

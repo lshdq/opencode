@@ -20,6 +20,7 @@ export function resolveDraftAgent<T extends { name: string }>(
     const selected = items.find((item) => item.name === selection.name)
 
     if (selected) return { item: selected, selection }
+
     // An unloaded or temporarily empty catalog cannot invalidate a manual choice.
     if (items.length === 0) return { item: undefined, selection }
   }

@@ -1487,6 +1487,7 @@ test("a root tab stays busy while its background shell runs", async ({ page }) =
   const sessionID = "ses_tab_shell"
   const directory = "C:/OpenCode/TabShell"
   const shellID = "shell_tab_background"
+
   const workspace = await openSession(page, {
     name: "TabShell",
     directory,
@@ -1505,8 +1506,9 @@ test("a root tab stays busy while its background shell runs", async ({ page }) =
       },
     ],
   })
+
   const tab = page.locator(`[data-titlebar-tab-slot]:has(a[href="${sessionHref(sessionID)}"])`)
-  const progress = tab.locator('[data-component="session-progress-indicator-v2"]')
+  const progress = tab.locator('[data-component="activity-ring"][data-mark="busy"]')
 
   await expect(progress).toBeVisible()
 
@@ -1519,7 +1521,8 @@ test("a root tab stays busy while its background shell runs", async ({ page }) =
       data: { id: shellID, status: "exited", exit: 0 },
     },
   ])
-  await expect(progress).toHaveCount(0)
+  await expect(progress).toBeHidden()
+  await expect(tab.locator("[data-titlebar-tab-title]")).toHaveText(workspace.session.title)
 })
 
 test("inactive tabs stay busy while work waits in their inbox, and pulse on a new prompt, as in the TUI", async ({

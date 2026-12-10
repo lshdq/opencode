@@ -81,6 +81,9 @@ const LEGACY_MIGRATION_CONCURRENCY = 4
 // Manual unread is client-local: the server's viewed watermark can only move forwards.
 const ManualUnreadStore = Persistence.struct({ sessions: Persistence.array(Schema.String) })
 
+// Shell metadata is caller-supplied; only string values identify an owning session.
+const isShellSessionID = Schema.is(Schema.String)
+
 const MAX_TERMINAL_MARKERS = 256
 
 const MAX_HYDRATED_ROOTS = 256
@@ -165,10 +168,12 @@ export function createServerNotificationState(input: {
   const deferred = new Map<string, DeferredCompletion>()
   const running = new Set<string>()
   const parents = new Map<string, string | undefined>()
+
   const shells = new Map<
     string,
     { ownerSessionID: string; ancestors: Set<string>; location: LocationRef | undefined }
   >()
+
   const deleted = new Set<string>()
   const pendingLifecycleEvents: LifecycleEvent[] = []
   const overflowedSessions = new Set<string>()
@@ -242,6 +247,7 @@ export function createServerNotificationState(input: {
   const advanceExecutionGeneration = (sessionID: string) => {
     const generation = executionGeneration(sessionID) + 1
     executionGenerations.set(sessionID, generation)
+
     return generation
   }
 
@@ -249,6 +255,7 @@ export function createServerNotificationState(input: {
 
   const isCurrentCompletion = (sessionID: string, eventID: string, generation: number, attempt: number) => {
     const marker = terminal.get(sessionID)
+
     return isCurrentAttempt(attempt) && marker?.eventID === eventID && marker?.generation === generation
   }
 
@@ -437,14 +444,18 @@ export function createServerNotificationState(input: {
 
     if (session) {
       failedLookups.delete(sessionID)
+
       return session
     }
 
     if (!input.data.session.sync) {
       failedLookups.delete(sessionID)
+
       return undefined
     }
+
     const existing = lookingUp.get(sessionID)
+
     if (existing) return existing
 
     const request = Promise.resolve()
@@ -452,17 +463,22 @@ export function createServerNotificationState(input: {
       .then(() => input.data.session.get(sessionID))
       .then((session) => {
         failedLookups.delete(sessionID)
+
         return session
       })
       .catch(() => {
         failedLookups.add(sessionID)
+
         if (failedLookups.size > MAX_TERMINAL_MARKERS) failedLookups.delete(failedLookups.values().next().value!)
+
         return undefined
       })
+
     lookingUp.set(sessionID, request)
     void request.then(() => {
       if (lookingUp.get(sessionID) === request) lookingUp.delete(sessionID)
     })
+
     return request
   }
 
@@ -476,8 +492,10 @@ export function createServerNotificationState(input: {
       ...hydrating.keys(),
       ...[...shells.values()].flatMap((shell) => [shell.ownerSessionID, ...shell.ancestors]),
     ])
+
     for (const [sessionID, marker] of terminal) {
       if (terminal.size <= MAX_TERMINAL_MARKERS) break
+
       if (protectedSessions.has(sessionID) || !marker.processed) continue
       terminal.delete(sessionID)
     }
@@ -487,6 +505,7 @@ export function createServerNotificationState(input: {
 
   const markTerminalProcessed = (sessionID: string, eventID: string, generation = executionGeneration(sessionID)) => {
     const marker = terminal.get(sessionID)
+
     if (marker?.eventID !== eventID || marker.generation !== generation) return
     marker.processed = true
     pruneTerminal()
@@ -494,6 +513,7 @@ export function createServerNotificationState(input: {
 
   const parentID = (sessionID: string) => {
     if (parents.has(sessionID)) return parents.get(sessionID)
+
     return input.data.session.get(sessionID)?.parentID
   }
 
@@ -504,6 +524,7 @@ export function createServerNotificationState(input: {
     while (!visited.has(currentID)) {
       visited.add(currentID)
       const currentParentID = parentID(currentID)
+
       if (!currentParentID) break
       currentID = currentParentID
     }
@@ -524,6 +545,7 @@ export function createServerNotificationState(input: {
 
     while (hydrated.size > MAX_HYDRATED_ROOTS) {
       const oldest = [...hydrated].find((rootID) => !protectedRoots.has(rootID)) ?? hydrated.values().next().value
+
       if (oldest === undefined) return
       hydrated.delete(oldest)
     }
@@ -546,6 +568,7 @@ export function createServerNotificationState(input: {
       if (visited.has(currentID)) break
       visited.add(currentID)
       const currentParentID = parentID(currentID)
+
       if (!currentParentID || visited.has(currentParentID)) break
       ancestors.add(currentParentID)
       currentID = currentParentID
@@ -563,6 +586,7 @@ export function createServerNotificationState(input: {
 
     for (const shellID of shells.keys()) {
       const shell = input.data.shell.get(shellID)
+
       if (!shell || shell.status !== "running") shells.delete(shellID)
     }
   }
@@ -575,6 +599,7 @@ export function createServerNotificationState(input: {
     if (reconnect && activeSessionIDs) {
       for (const sessionID of activeSessionIDs) {
         if (deleted.has(sessionID)) continue
+
         if (!running.has(sessionID)) advanceExecutionGeneration(sessionID)
         terminal.delete(sessionID)
         deferred.delete(sessionID)
@@ -587,12 +612,14 @@ export function createServerNotificationState(input: {
     for (const session of sessions) {
       if (deleted.has(session.id)) continue
       parents.set(session.id, session.parentID)
+
       if (!reconnect) continue
 
       // Reconnect status is authoritative for the current execution: an old terminal marker must not hide it.
       const statusRunning = input.data.session.status?.(session.id) === "running"
       const active = activeSessionIDs?.has(session.id) ?? false
       const knownRunning = !activeSessionIDs && running.has(session.id)
+
       if (statusRunning || active || knownRunning) {
         if (!knownRunning) {
           if (!running.has(session.id)) advanceExecutionGeneration(session.id)
@@ -601,13 +628,16 @@ export function createServerNotificationState(input: {
           overflowedSessions.delete(session.id)
           overflowedTerminalEvents.delete(session.id)
         }
+
         running.add(session.id)
         continue
       }
+
       running.delete(session.id)
     }
 
     const retained = new Set([...running, ...deferred.keys()])
+
     for (const shell of shells.values()) {
       retained.add(shell.ownerSessionID)
       shell.ancestors.forEach((ancestorID) => retained.add(ancestorID))
@@ -616,13 +646,16 @@ export function createServerNotificationState(input: {
     for (const sessionID of retained) {
       const visited = new Set<string>()
       let currentID: string | undefined = sessionID
+
       while (currentID && !visited.has(currentID)) {
         visited.add(currentID)
         retained.add(currentID)
         const session = input.data.session.get(currentID)
+
         if (session) parents.set(currentID, session.parentID)
         else if (!parents.has(currentID)) parents.set(currentID, undefined)
         const currentParentID = parents.get(currentID)
+
         if (!currentParentID) break
         currentID = currentParentID
       }
@@ -648,6 +681,7 @@ export function createServerNotificationState(input: {
     const results = await Promise.allSettled(
       [...locations.values()].map((location) => input.data.shell?.sync?.(location)),
     )
+
     return results.every((result) => result.status === "fulfilled")
   }
 
@@ -661,20 +695,24 @@ export function createServerNotificationState(input: {
     if (input.data.session.sync) {
       for (;;) {
         const pending = [...discovered].filter((sessionID) => !synced.has(sessionID))
+
         if (pending.length === 0) break
 
         pending.forEach((sessionID) => {
           input.data.session.invalidate?.(sessionID)
         })
+
         const results = await Promise.allSettled(
           pending.map((sessionID) =>
             Promise.resolve().then(() => input.data.session.sync?.(sessionID, { children: true })),
           ),
         )
+
         if (results.some((result) => result.status === "rejected")) complete = false
         pending.forEach((sessionID) => synced.add(sessionID))
 
         for (const sessionID of input.data.session.family?.(rootID) ?? []) discovered.add(sessionID)
+
         for (const session of sessionList()) {
           if (session.id === rootID || input.data.session.root?.(session.id) === rootID) discovered.add(session.id)
         }
@@ -682,35 +720,44 @@ export function createServerNotificationState(input: {
     }
 
     const locations = new Map<string, LocationRef>()
+
     for (const sessionID of discovered) addLocation(locations, input.data.session.get(sessionID)?.location)
+
     for (const session of sessionList()) {
       if (session.id === rootID || input.data.session.root?.(session.id) === rootID)
         addLocation(locations, session.location)
     }
+
     for (const shell of shells.values()) {
       if (shell.ownerSessionID === rootID || shell.ancestors.has(rootID)) addLocation(locations, shell.location)
     }
+
     if (locations.size === 0) addLocation(locations, input.data.location?.default?.())
 
     if (!(await syncLocations(locations))) complete = false
+
     return complete
   }
 
   const hydrateRoot = (rootID: string) => {
     if (hydrated.has(rootID)) {
       rememberHydrated(rootID)
+
       return Promise.resolve(true)
     }
 
     const existing = hydrating.get(rootID)
+
     if (existing) return existing
 
     const request = syncRootFamily(rootID).catch(() => false)
     hydrating.set(rootID, request)
     void request.then((complete) => {
       if (complete && hydrating.get(rootID) === request) rememberHydrated(rootID)
+
       if (hydrating.get(rootID) === request) hydrating.delete(rootID)
     })
+
     return request
   }
 
@@ -724,12 +771,15 @@ export function createServerNotificationState(input: {
     if (!input.data.session.sync && !input.data.shell?.sync) return hydrateRoot(sessionID)
 
     let timer: ReturnType<typeof setTimeout> | undefined
+
     const timeout = new Promise<false>((resolve) => {
       timer = setTimeout(() => {
         if (timer) completionHydrationTimers.delete(timer)
+
         if (current()) invalidateHydration(sessionID)
         resolve(false)
       }, RECONNECT_DEADLINE)
+
       if (timer) completionHydrationTimers.add(timer)
     })
 
@@ -744,6 +794,7 @@ export function createServerNotificationState(input: {
     if (input.data.shell?.listBySession) return input.data.shell.listBySession(sessionID)
 
     const location = input.data.location?.default?.()
+
     if (!location || !input.data.shell?.list) return []
 
     return input.data.shell.list(location).filter((shell) => shell.metadata.sessionID === sessionID)
@@ -754,10 +805,13 @@ export function createServerNotificationState(input: {
 
     const visited = new Set<string>()
     let currentID: string | undefined = sessionID
+
     while (currentID && !visited.has(currentID)) {
       visited.add(currentID)
       const currentParentID = parentID(currentID)
+
       if (!currentParentID) break
+
       if (currentParentID === ancestorID) return true
       currentID = currentParentID
     }
@@ -767,23 +821,30 @@ export function createServerNotificationState(input: {
 
   const isRunning = (sessionID: string) => {
     if (deleted.has(sessionID)) return false
+
     if (input.data.session.status?.(sessionID) === "running") return true
+
     if (activeSessionIDs) return activeSessionIDs.has(sessionID)
+
     if (terminal.has(sessionID)) return false
+
     return running.has(sessionID)
   }
 
   const hasRunningBackground = (sessionID: string) => {
     synchronize()
+
     const candidates = new Set([
       ...sessionList().map((session) => session.id),
       ...(input.data.session.family?.(sessionID) ?? []),
       ...running,
       ...(activeSessionIDs ?? []),
     ])
+
     for (const shell of shells.values()) candidates.add(shell.ownerSessionID)
 
     const descendants = [...candidates].filter((candidateID) => isDescendant(candidateID, sessionID))
+
     if (descendants.some(isRunning)) return true
 
     if (pendingLifecycleEvents.some((event) => isDescendant(event.data.sessionID, sessionID))) return true
@@ -802,10 +863,13 @@ export function createServerNotificationState(input: {
 
     if (marker?.eventID !== eventID || marker.generation !== generation) return
     marker.processed = true
+
     if (input.muted(sessionID)) {
       pruneTerminal()
+
       return
     }
+
     if (hasOpenTab) marker.notified = true
 
     if (hasOpenTab && settings.sounds.agentEnabled()) {
@@ -831,6 +895,7 @@ export function createServerNotificationState(input: {
       clearTimeout(deferredRecoveryTimer)
       deferredRecoveryTimer = undefined
     }
+
     if (reset) deferredRecoveryAttempts = 0
   }
 
@@ -849,6 +914,7 @@ export function createServerNotificationState(input: {
     deferredRecoveryAttempts++
     deferredRecoveryTimer = setTimeout(() => {
       deferredRecoveryTimer = undefined
+
       if (disposed.value || reconnecting || pendingLifecycleOverflowed || deferred.size === 0) return
       requestDeferredFlush(false)
     }, delay)
@@ -874,22 +940,27 @@ export function createServerNotificationState(input: {
             return
 
           const marker = terminal.get(sessionID)
+
           if (marker?.type === "session.execution.failed") {
             const session = await lookup(sessionID)
+
             if (deleted.has(sessionID) || !session || !isCurrentCompletion(sessionID, eventID, generation, attempt))
               return
 
             deferred.delete(sessionID)
             handleSessionError(sessionID, eventID, generation, attempt)
+
             return
           }
 
           const hydrated = await hydrateForCompletion(sessionID, () =>
             isCurrentCompletion(sessionID, eventID, generation, attempt),
           )
+
           if (!isCurrentCompletion(sessionID, eventID, generation, attempt) || !hydrated) return
 
           const session = await lookup(sessionID)
+
           if (
             deleted.has(sessionID) ||
             !session ||
@@ -906,6 +977,7 @@ export function createServerNotificationState(input: {
           notifySessionIdle(sessionID, eventID, generation, session)
         } finally {
           settlingDeferred.delete(sessionID)
+
           if (isCurrentAttempt(attempt) && deferred.has(sessionID) && deferredRevision !== revision)
             scheduleDeferredFlush()
           else if (isCurrentAttempt(attempt) && deferred.has(sessionID)) scheduleDeferredRecovery()
@@ -919,12 +991,14 @@ export function createServerNotificationState(input: {
     deferredFlushScheduled = true
     queueMicrotask(() => {
       deferredFlushScheduled = false
+
       if (!disposed.value) flushDeferred()
     })
   }
 
   const requestDeferredFlush = (resetRecovery = true) => {
     deferredRevision++
+
     if (resetRecovery) cancelDeferredRecovery()
     flushDeferred()
   }
@@ -946,32 +1020,42 @@ export function createServerNotificationState(input: {
     const attempt = reconnectAttempt
     const revision = deferredRevision
     let deferredSetRevision: number | undefined
+
     const process = async (session: SessionInfo | undefined) => {
       if (!session) {
         if (!failedLookups.delete(sessionID)) {
           if (isCurrentCompletion(sessionID, eventID, generation, attempt))
             markTerminalProcessed(sessionID, eventID, generation)
+
           return
         }
+
         if (!isCurrentRootCompletion(sessionID, eventID, generation)) return
         deferred.set(sessionID, { eventID, generation })
         deferredRevision++
         deferredSetRevision = deferredRevision
+
         return
       }
+
       if (!isCurrentCompletion(sessionID, eventID, generation, attempt)) return
+
       if (!isCurrentRootCompletion(sessionID, eventID, generation, session)) {
         if (session.parentID || parentID(sessionID) !== undefined) markTerminalProcessed(sessionID, eventID, generation)
+
         return
       }
 
       const marker = terminal.get(sessionID)
+
       if (marker?.eventID === eventID && marker.generation === generation) marker.idle = session.time?.idle
 
       const hydrated = await hydrateForCompletion(sessionID, () =>
         isCurrentCompletion(sessionID, eventID, generation, attempt),
       )
+
       if (!isCurrentCompletion(sessionID, eventID, generation, attempt)) return
+
       if (!isCurrentRootCompletion(sessionID, eventID, generation, session)) return
 
       if (!hydrated || reconnecting) {
@@ -979,15 +1063,18 @@ export function createServerNotificationState(input: {
         deferred.set(sessionID, { eventID, generation })
         deferredRevision++
         deferredSetRevision = deferredRevision
+
         return
       }
 
       if (!isCurrentRootCompletion(sessionID, eventID, generation, session)) return
+
       if (hasRunningBackground(sessionID)) {
         if (!isCurrentRootCompletion(sessionID, eventID, generation, session)) return
         deferred.set(sessionID, { eventID, generation })
         deferredRevision++
         deferredSetRevision = deferredRevision
+
         return
       }
 
@@ -996,18 +1083,23 @@ export function createServerNotificationState(input: {
     }
 
     const session = input.data.session.get(sessionID)
+
     if (session && !input.preferencesLoaded) {
       void process(session).finally(() => {
         if (!isCurrentAttempt(attempt) || !deferred.has(sessionID)) return
+
         if (deferredRevision !== (deferredSetRevision ?? revision)) scheduleDeferredFlush()
         else scheduleDeferredRecovery()
       })
+
       return
     }
+
     void lookup(sessionID)
       .then(process)
       .finally(() => {
         if (!isCurrentAttempt(attempt) || !deferred.has(sessionID)) return
+
         if (deferredRevision !== (deferredSetRevision ?? revision)) scheduleDeferredFlush()
         else scheduleDeferredRecovery()
       })
@@ -1024,6 +1116,7 @@ export function createServerNotificationState(input: {
 
       if (input.muted(sessionID)) {
         markTerminalProcessed(sessionID, eventID, generation)
+
         return
       }
 
@@ -1037,6 +1130,7 @@ export function createServerNotificationState(input: {
 
       if (parentID(sessionID) !== undefined || session?.parentID) {
         pruneTerminal()
+
         return
       }
 
@@ -1063,10 +1157,13 @@ export function createServerNotificationState(input: {
     }
 
     const session = input.data.session.get(sessionID)
+
     if (session && !input.preferencesLoaded) {
       process(session)
+
       return
     }
+
     void lookup(sessionID).then((session) => {
       if (!isCurrentCompletion(sessionID, eventID, generation, attempt)) return
       process(session)
@@ -1135,6 +1232,7 @@ export function createServerNotificationState(input: {
   const processTerminalEvent = (event: TerminalEvent, expectedGeneration?: number) => {
     const sessionID = event.data.sessionID
     const previous = terminal.get(sessionID)
+
     if (previous?.eventID === event.id) return
     const statusRunning = input.data.session.status?.(sessionID) === "running"
 
@@ -1154,8 +1252,10 @@ export function createServerNotificationState(input: {
       deferred.delete(sessionID)
       running.delete(sessionID)
     }
+
     activeSessionIDs?.delete(sessionID)
     const marker = terminal.get(sessionID)
+
     if (
       deleted.has(sessionID) ||
       marker?.notified ||
@@ -1166,15 +1266,18 @@ export function createServerNotificationState(input: {
       return
 
     pruneTerminal()
+
     if (pendingTerminalCount() >= MAX_TERMINAL_MARKERS) {
       // Keep only bounded recovery state. It is deliberately not turned into a processed marker: recovery may notify
       // after the server exposes a newer idle watermark, but an incomplete settlement must never become a false alert.
       rememberOverflowedEvent(event)
       scheduleLifecycleOverflowRecovery()
+
       return
     }
 
     const generation = executionGeneration(sessionID)
+
     if (expectedGeneration !== undefined && generation !== expectedGeneration) return
     terminal.set(sessionID, {
       eventID: event.id,
@@ -1190,6 +1293,7 @@ export function createServerNotificationState(input: {
       deferred.delete(sessionID)
       handleSessionError(sessionID, event.id, generation, reconnectAttempt)
       requestDeferredFlush()
+
       return
     }
 
@@ -1201,6 +1305,7 @@ export function createServerNotificationState(input: {
     if (event.type === "session.execution.started") {
       if (deleted.has(event.data.sessionID)) return
       const generation = expectedGeneration ?? advanceExecutionGeneration(event.data.sessionID)
+
       if (expectedGeneration !== undefined) executionGenerations.set(event.data.sessionID, generation)
       activeSessionIDs?.add(event.data.sessionID)
       invalidateHydration(event.data.sessionID)
@@ -1210,7 +1315,9 @@ export function createServerNotificationState(input: {
       overflowedTerminalEvents.delete(event.data.sessionID)
       running.add(event.data.sessionID)
       const session = input.data.session.get(event.data.sessionID)
+
       if (session) parents.set(event.data.sessionID, session.parentID)
+
       return
     }
 
@@ -1221,6 +1328,7 @@ export function createServerNotificationState(input: {
       deferred.delete(event.data.sessionID)
       overflowedSessions.delete(event.data.sessionID)
       overflowedTerminalEvents.delete(event.data.sessionID)
+
       if (!terminal.has(event.data.sessionID))
         terminal.set(event.data.sessionID, {
           eventID: event.id,
@@ -1231,6 +1339,7 @@ export function createServerNotificationState(input: {
         })
       pruneTerminal()
       requestDeferredFlush()
+
       return
     }
 
@@ -1239,20 +1348,27 @@ export function createServerNotificationState(input: {
 
   const rememberOverflowedSession = (sessionID: string) => {
     overflowedSessions.add(sessionID)
+
     if (overflowedSessions.size <= MAX_PENDING_LIFECYCLE_EVENTS) return
     const oldest = overflowedSessions.values().next().value
+
     if (oldest !== undefined) overflowedSessions.delete(oldest)
   }
 
   const rememberOverflowedEvent = (event: LifecycleEvent, generation = executionGeneration(event.data.sessionID)) => {
     rememberOverflowedSession(event.data.sessionID)
+
     if (event.type === "session.execution.started") {
       overflowedTerminalEvents.delete(event.data.sessionID)
+
       return
     }
+
     overflowedTerminalEvents.set(event.data.sessionID, { event, generation })
+
     if (overflowedTerminalEvents.size <= MAX_PENDING_LIFECYCLE_EVENTS * 2) return
     const oldest = overflowedTerminalEvents.keys().next().value
+
     if (oldest !== undefined) overflowedTerminalEvents.delete(oldest)
   }
 
@@ -1264,6 +1380,7 @@ export function createServerNotificationState(input: {
 
     while (pendingLifecycleEvents.length) {
       const event = pendingLifecycleEvents.shift()
+
       if (event) processLifecycleEvent(event)
     }
 
@@ -1277,8 +1394,11 @@ export function createServerNotificationState(input: {
     const restore = (event: LifecycleEvent) => {
       const sessionID = event.data.sessionID
       const marker = terminal.get(sessionID)
+
       if (deleted.has(sessionID) || (marker?.eventID === event.id && marker.processed)) return
+
       if (running.has(sessionID) && !marker) return
+
       if (!overflowedTerminalEvents.has(sessionID)) rememberOverflowedEvent(event)
     }
 
@@ -1301,10 +1421,12 @@ export function createServerNotificationState(input: {
     for (const sessionID of affected) {
       if (deleted.has(sessionID)) continue
       const snapshotGeneration = snapshotGenerations?.get(sessionID)
+
       if (snapshotGeneration !== undefined && executionGeneration(sessionID) !== snapshotGeneration) continue
 
       const marker = terminal.get(sessionID)
       const overflow = terminalEvents.get(sessionID)
+
       if (overflow) {
         // A newer lifecycle event may have superseded the failed recovery while it was awaiting I/O. Do not put the
         // old event back in front of the newer marker or an active execution.
@@ -1314,17 +1436,21 @@ export function createServerNotificationState(input: {
           overflowedSessions.delete(sessionID)
           continue
         }
+
         if (marker?.eventID === overflow.event.id && marker.generation === overflow.generation && marker.processed) {
           overflowedTerminalEvents.delete(sessionID)
           overflowedSessions.delete(sessionID)
           continue
         }
+
         if (running.has(sessionID) && !marker) {
           overflowedSessions.delete(sessionID)
+
           if (overflowedTerminalEvents.get(sessionID)?.event.id === overflow.event.id)
             overflowedTerminalEvents.delete(sessionID)
           continue
         }
+
         if (!overflowedTerminalEvents.has(sessionID) && !overflowedSessions.has(sessionID))
           rememberOverflowedEvent(overflow.event, overflow.generation)
         continue
@@ -1334,6 +1460,7 @@ export function createServerNotificationState(input: {
         overflowedSessions.delete(sessionID)
         continue
       }
+
       rememberOverflowedSession(sessionID)
     }
   }
@@ -1346,26 +1473,34 @@ export function createServerNotificationState(input: {
     const terminalEvents = new Map(overflowedTerminalEvents)
     const snapshotGenerations = new Map(affected.map((sessionID) => [sessionID, executionGeneration(sessionID)]))
     affected.forEach((sessionID) => overflowedSessions.delete(sessionID))
+
     for (const [sessionID, overflow] of terminalEvents) {
       if (overflowedTerminalEvents.get(sessionID)?.event.id === overflow.event.id)
         overflowedTerminalEvents.delete(sessionID)
     }
+
     const pendingEvents = pendingLifecycleEvents.splice(0)
     const pendingOverflowed = pendingLifecycleOverflowed
     pendingLifecycleOverflowed = false
+
     const restoreIfInvalidated = () => {
       if (disposed.value || isCurrent()) return false
       restoreLifecycleOverflow(new Set(affected), terminalEvents, pendingEvents, pendingOverflowed, snapshotGenerations)
+
       return true
     }
 
     const roots = new Set(affected.map((sessionID) => input.data.session.root?.(sessionID) ?? sessionID))
     const hydration = await Promise.allSettled([...roots].map((rootID) => hydrateRoot(rootID)))
+
     if (disposed.value) return { success: false, progressed: false, retry: false }
+
     if (!isCurrent()) {
       restoreIfInvalidated()
+
       return { success: false, progressed: false, retry: false }
     }
+
     if (hydration.some((result) => result.status === "rejected" || !result.value)) {
       if (!disposed.value && isCurrent())
         restoreLifecycleOverflow(
@@ -1375,10 +1510,12 @@ export function createServerNotificationState(input: {
           pendingOverflowed,
           snapshotGenerations,
         )
+
       return { success: false, progressed: false, retry: false }
     }
 
     synchronize(true)
+
     if (!replayPendingLifecycleEvents()) {
       if (isCurrent())
         restoreLifecycleOverflow(
@@ -1389,6 +1526,7 @@ export function createServerNotificationState(input: {
           snapshotGenerations,
         )
       else restoreIfInvalidated()
+
       return { success: false, progressed: false, retry: false }
     }
 
@@ -1398,13 +1536,18 @@ export function createServerNotificationState(input: {
     for (const sessionID of affected) {
       if (!isCurrent()) {
         restoreIfInvalidated()
+
         return { success: false, progressed: false, retry: false }
       }
+
       const snapshotGeneration = snapshotGenerations.get(sessionID)
       const event = terminalEvents.get(sessionID)
+
       if (snapshotGeneration !== executionGeneration(sessionID)) continue
+
       if (deleted.has(sessionID) || (!event && isRunning(sessionID))) {
         overflowedSessions.delete(sessionID)
+
         if (event && overflowedTerminalEvents.get(sessionID)?.event.id === event.event.id)
           overflowedTerminalEvents.delete(sessionID)
         continue
@@ -1412,6 +1555,7 @@ export function createServerNotificationState(input: {
 
       const session = input.data.session.get(sessionID)
       const idle = session?.time?.idle
+
       if (!session || idle === undefined) {
         unresolved.add(sessionID)
         continue
@@ -1423,32 +1567,39 @@ export function createServerNotificationState(input: {
     for (const sessionID of ready) {
       if (!isCurrent()) {
         restoreIfInvalidated()
+
         return { success: false, progressed: false, retry: false }
       }
 
       const snapshotGeneration = snapshotGenerations.get(sessionID)
+
       if (snapshotGeneration !== executionGeneration(sessionID)) continue
       const event = terminalEvents.get(sessionID)
       const session = input.data.session.get(sessionID)
       const idle = session?.time?.idle
+
       if (!session || idle === undefined) {
         unresolved.add(sessionID)
         continue
       }
 
       const marker = terminal.get(sessionID)
+
       if (marker && marker.generation === snapshotGeneration && (marker.idle === undefined || marker.idle >= idle)) {
         overflowedSessions.delete(sessionID)
+
         if (event && overflowedTerminalEvents.get(sessionID)?.event.id === event.event.id)
           overflowedTerminalEvents.delete(sessionID)
         continue
       }
 
       overflowedSessions.delete(sessionID)
+
       if (event && overflowedTerminalEvents.get(sessionID)?.event.id === event.event.id)
         overflowedTerminalEvents.delete(sessionID)
       terminal.delete(sessionID)
       deferred.delete(sessionID)
+
       if (event) {
         if (event.event.type === "session.execution.interrupted") processLifecycleEvent(event.event, event.generation)
         else processTerminalEvent(event.event, event.generation)
@@ -1469,26 +1620,33 @@ export function createServerNotificationState(input: {
 
   const scheduleLifecycleOverflowRecovery = () => {
     if (disposed.value) return
+
     if (lifecycleOverflowRecovery) {
       lifecycleOverflowRecoveryPending = true
+
       return
     }
+
     if (reconnecting || input.sdk.connection.status() !== "connected" || !hasLifecycleRecovery()) return
 
     const attempt = reconnectAttempt
     lifecycleOverflowRecoveryPending = false
+
     const recovery = recoverLifecycleOverflow(() => isCurrentAttempt(attempt)).then(
       () => {},
       () => {},
     )
+
     const completion = recovery.finally(() => {
       if (lifecycleOverflowRecovery !== completion) return
       lifecycleOverflowRecovery = undefined
       const shouldRecoverAgain = lifecycleOverflowRecoveryPending
       lifecycleOverflowRecoveryPending = false
+
       if (shouldRecoverAgain && isCurrentAttempt(attempt) && !reconnecting)
         queueMicrotask(() => scheduleLifecycleOverflowRecovery())
     })
+
     lifecycleOverflowRecovery = completion
   }
 
@@ -1502,12 +1660,15 @@ export function createServerNotificationState(input: {
         const latestStarted = pendingLifecycleEvents.findLastIndex(
           (pending) => pending.data.sessionID === event.data.sessionID && pending.type === "session.execution.started",
         )
+
         const existing = pendingLifecycleEvents.findIndex(
           (pending, index) =>
             index > latestStarted && pending.data.sessionID === event.data.sessionID && pending.type === event.type,
         )
+
         if (existing >= 0) {
           pendingLifecycleEvents[existing] = event
+
           return
         }
       }
@@ -1516,19 +1677,23 @@ export function createServerNotificationState(input: {
         pendingLifecycleOverflowed = true
         pendingLifecycleEvents.forEach(rememberOverflowedEvent)
         rememberOverflowedEvent(event)
+
         return
       }
 
       if (pendingLifecycleOverflowed) rememberOverflowedEvent(event)
       pendingLifecycleEvents.push(event)
+
       return
     }
+
     processLifecycleEvent(event)
   }
 
   const withReconnectDeadline = (operation: Promise<void>) => {
     let timer: ReturnType<typeof setTimeout> | undefined
     let cancel = () => {}
+
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error("notification reconnect timed out")), RECONNECT_DEADLINE)
       cancel = () => {
@@ -1536,10 +1701,12 @@ export function createServerNotificationState(input: {
         reject(new Error("notification reconnect cancelled"))
       }
     })
+
     cancelReconnectDeadline = cancel
 
     return Promise.race([operation, deadline]).finally(() => {
       if (timer) clearTimeout(timer)
+
       if (cancelReconnectDeadline === cancel) cancelReconnectDeadline = undefined
     })
   }
@@ -1555,25 +1722,33 @@ export function createServerNotificationState(input: {
     const work = async () => {
       // Reconnect owns lifecycle reconciliation. Wait for an already-running online pass instead of racing it.
       if (lifecycleOverflowRecovery) await lifecycleOverflowRecovery
+
       if (!isCurrent()) return
 
       activeSessionIDs = undefined
       const active = await Promise.resolve().then(() => input.sdk.api.session.active())
+
       if (!isCurrent()) return
       activeSessionIDs = new Set(Object.keys(active))
 
       const locations = new Map<string, LocationRef>()
+
       for (const session of sessionList()) addLocation(locations, session.location)
+
       for (const shell of shells.values()) addLocation(locations, shell.location)
+
       if (locations.size === 0) addLocation(locations, input.data.location?.default?.())
 
       const roots = new Set<string>()
+
       const addRootCandidate = (sessionID: string) => {
         roots.add(input.data.session.root?.(sessionID) ?? sessionID)
       }
+
       for (const session of sessionList()) {
         if (!session.parentID) addRootCandidate(session.id)
       }
+
       for (const sessionID of [
         ...running,
         ...deferred.keys(),
@@ -1584,6 +1759,7 @@ export function createServerNotificationState(input: {
         ...(activeSessionIDs ?? []),
       ])
         addRootCandidate(sessionID)
+
       for (const shell of shells.values()) addRootCandidate(shell.ownerSessionID)
 
       hydrated.clear()
@@ -1593,29 +1769,37 @@ export function createServerNotificationState(input: {
       deferredRevision++
 
       for (const location of locations.values()) input.data.shell?.invalidate?.(location)
+
       for (const rootID of roots) input.data.session.invalidate?.(rootID)
 
       const results = await Promise.all([syncLocations(locations), ...[...roots].map((rootID) => hydrateRoot(rootID))])
+
       if (!isCurrent()) return
+
       if (results.some((result) => !result)) throw new Error("notification reconnect hydration failed")
 
       synchronize(true)
+
       if (!isCurrent()) return
 
       if (flushPendingLifecycleEvents() && !hasLifecycleRecovery()) {
         completed = true
+
         return
       }
 
       if (hasLifecycleRecovery()) {
         const recovery = await recoverLifecycleOverflow(isCurrent)
+
         if (!isCurrent()) return
         scheduleLifecycleRecoveryAfterReconnect = recovery.retry
+
         if (!recovery.success) {
           fail()
           // A known completion may already be waiting in deferred. It is safe to settle that marker after the
           // reconnect snapshot succeeded, but never manufacture one when hydration itself failed.
           completed = recovery.progressed
+
           return
         }
       }
@@ -1652,7 +1836,9 @@ export function createServerNotificationState(input: {
       .catch(fail)
       .finally(() => {
         reconnecting = undefined
+
         if (disposed.value) return
+
         if (completed) {
           for (const [sessionID, marker] of terminal) {
             if (
@@ -1661,6 +1847,7 @@ export function createServerNotificationState(input: {
             )
               deferred.set(sessionID, { eventID: marker.eventID, generation: marker.generation })
           }
+
           if (flushPendingLifecycleEvents()) requestDeferredFlush()
 
           if (scheduleLifecycleRecoveryAfterReconnect && input.sdk.connection?.status?.() === "connected") {
@@ -1669,6 +1856,7 @@ export function createServerNotificationState(input: {
                 scheduleLifecycleOverflowRecovery()
             })
           }
+
           return
         }
 
@@ -1678,6 +1866,7 @@ export function createServerNotificationState(input: {
         queueMicrotask(() => {
           if (disposed.value || reconnecting) return
           requestDeferredFlush()
+
           if (input.sdk.connection?.status?.() === "connected") scheduleLifecycleOverflowRecovery()
         })
       })
@@ -1692,10 +1881,13 @@ export function createServerNotificationState(input: {
       updateManual(event.data.sessionID, false)
       invalidateHydration(event.data.sessionID)
       deleted.add(event.data.sessionID)
+
       if (deleted.size > MAX_DELETED_MARKERS) {
         const oldest = deleted.values().next().value
+
         if (oldest !== undefined) deleted.delete(oldest)
       }
+
       running.delete(event.data.sessionID)
       failedLookups.delete(event.data.sessionID)
       terminal.delete(event.data.sessionID)
@@ -1712,22 +1904,29 @@ export function createServerNotificationState(input: {
 
     if (event.type === "permission.asked") {
       void handleRequest("permission", event.data.sessionID, event.data.id)
+
       return
     }
+
     if (event.type === "form.created") {
       const kind = event.data.form.metadata?.kind
+
       if (kind === "question" || kind === "mcp-elicitation" || kind === "websearch.provider")
         void handleRequest(kind, event.data.form.sessionID, event.data.form.id)
+
       return
     }
+
     if (event.type === "server.connected") {
       void reconnect()
+
       return
     }
 
     if (event.type === "session.created") {
       deleted.delete(event.data.sessionID)
       invalidateHydration(event.data.sessionID)
+
       if (event.data.parentID) invalidateHydration(event.data.parentID)
       overflowedSessions.delete(event.data.sessionID)
       overflowedTerminalEvents.delete(event.data.sessionID)
@@ -1735,13 +1934,16 @@ export function createServerNotificationState(input: {
       parents.set(event.data.sessionID, event.data.parentID)
       refreshShellAncestors()
       requestDeferredFlush()
+
       return
     }
 
     if (event.type === "shell.created") {
       const sessionID = event.data.info.metadata.sessionID
-      if (typeof sessionID !== "string" || event.data.info.status !== "running") {
+
+      if (!isShellSessionID(sessionID) || event.data.info.status !== "running") {
         shells.delete(event.data.info.id)
+
         return
       }
 
@@ -1751,6 +1953,7 @@ export function createServerNotificationState(input: {
         location: event.location ?? input.data.location?.default?.(),
       })
       synchronize()
+
       return
     }
 
@@ -1758,6 +1961,7 @@ export function createServerNotificationState(input: {
       shells.delete(event.data.id)
       synchronize()
       requestDeferredFlush()
+
       return
     }
 
