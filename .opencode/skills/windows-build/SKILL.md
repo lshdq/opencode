@@ -8,7 +8,7 @@ slash: true
 
 ## Windows x64 构建与部署契约
 
-入口为仓库根目录的 `packages/cli/script/build-win.ps1`，要求 PowerShell 7 和 Bun 1.4.2。脚本默认 Bun 路径为当前本机存在的 `D:\Program\bun\bin\bun.exe`；其他安装位置可用 `-Bun '<路径>'` 覆盖，脚本会检查文件存在且版本为 1.4.2。保留冻结依赖、源码哈希、独立构建目录与隔离 cold/warm smoke；`--skip-web-ui` 不代表 Web UI 已通过验收。构建时不得自动拉取上游、更新 lockfile 或从远端最新版本猜测版本。
+入口为仓库根目录的 `packages/cli/script/build-win.ps1`，要求 PowerShell 7 和 Bun 1.4.4。脚本默认 Bun 路径为当前本机存在的 `D:\Program\bun\bin\bun.exe`；其他安装位置可用 `-Bun '<路径>'` 覆盖，脚本会检查文件是否存在及其版本是否符合上述要求。保留冻结依赖、源码哈希、独立构建目录与隔离 cold/warm smoke；`--skip-web-ui` 不代表 Web UI 已通过验收。构建时不得自动拉取上游、更新 lockfile 或从远端最新版本猜测版本。
 
 目标版本须从**已合入本 fork 的上游基线**读取：`git merge-base HEAD upstream/dev` 对应提交的根 `package.json` 中的 `version`。`upstream/dev` 前进但尚未合入时不得改变本次构建版本；最终产物的 `--version` 必须与该版本一致，不得硬编码特定发布版本。若缺少可信本地引用或版本无法验证，停止而不是猜测。
 
