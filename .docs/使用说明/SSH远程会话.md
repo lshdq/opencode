@@ -1,0 +1,61 @@
+# 用 SSH 继续另一台电脑的 OpenCode 会话
+
+A 是运行任务的电脑，B 是访问端，C 是双方都能登录且可信的 SSH 中转机。A、B 可以位于不同内网。两段 SSH 均终止在 C，C 的管理员可以看到转发的数据。授权范围为整个 OpenCode 实例，端口隔离不代表数据库隔离。
+
+## 1. 准备 SSH
+在 A、B 的 ~/.ssh/config（Windows 为 %USERPROFILE%\.ssh\config）分别设置别名。密钥可以不同，公钥分别授权给 C 的 SSH 账户。
+
+```sshconfig
+Host my-server
+    HostName 203.0.113.10
+    User relay
+    Port 22
+    IdentityFile D:/ssh/keys/server_ed25519
+    IdentitiesOnly yes
+```
+
+将示例地址替换成实际 IP。C 允许端口转发，sshd 的 GatewayPorts 使用 no（推荐）或 clientspecified，不能是 yes，否则可能强制监听公网。A、B 先各自运行 ssh my-server 核对主机指纹；带口令私钥预先加入 ssh-agent。A 要能用 ssh -o BatchMode=yes my-server 非交互登录。建议别名专用，不要给它附加其他转发或后台运行配置。
+
+## 2. 配置 A
+在用户级 OpenCode 配置目录（通常为 ~/.config/opencode，或使用 XDG_CONFIG_HOME 下的 opencode，显式指定 OPENCODE_CONFIG_DIR 时用该目录）创建 remote.jsonc：
+
+```jsonc
+{
+  "profiles": {
+    "工作1": { "ssh": "my-server", "port": 14096, "password": "{env:OPENCODE_REMOTE_PASSWORD_1}" },
+    "工作2": { "ssh": "my-server", "port": 14097, "password": "{env:OPENCODE_REMOTE_PASSWORD_2}" }
+  }
+}
+```
+
+每个配置使用独立的 C 端口和密码。密码为 OpenCode 登录密码，使用 OPENCODE_REMOTE_PASSWORD_ 前缀的环境变量引用，使用 Web 或 Desktop 登录时请用可打印 ASCII 密码，客户端的 Basic 编码不支持中文等字符；建议用密码管理器为每组生成不同的长随机密码。PowerShell 7 示例：
+
+```powershell
+$env:OPENCODE_REMOTE_PASSWORD_1 = Read-Host '工作1密码' -MaskInput
+$env:OPENCODE_REMOTE_PASSWORD_2 = Read-Host '工作2密码' -MaskInput
+opencode --standalone
+```
+
+在运行任务的 TUI 中输入 /remote，选一组配置。另一个实例可选另一组。A 本地端口仍随机，任务和会话无需重启。环境变量在启动时提供，修改后要在新实例使用。只在连接成功后使用对应端口。
+
+## 3. 在 B 上连接
+从 A 的菜单复制 B 端命令，或手动运行以下命令并保持窗口打开：
+
+```powershell
+ssh -N -T -o ExitOnForwardFailure=yes -L 127.0.0.1:14096:127.0.0.1:14096 my-server
+```
+
+另开终端连接。输入与 A 的工作1配置相同的固定密码，在 /sessions 选择原会话（Ctrl+A 切换全部项目）。
+
+```powershell
+$env:OPENCODE_PASSWORD = Read-Host '工作1密码' -MaskInput
+opencode --server http://127.0.0.1:14096
+```
+
+也可在 Desktop 添加该服务器，或在 A 的构建包含 Web UI 时用浏览器打开 http://127.0.0.1:14096，选择密码登录。用户名如需填写是 opencode。此路径不使用配对链接。Windows 构建需要给 packages/cli/script/build-win.ps1 加 -WithWebUI；默认精简构建未内嵌网页。
+
+## 4. 切换、关闭和排错
+- A 用 /remote 查看状态、切换或关闭。保持 A 电脑和 TUI 运行；退出实例会关闭反向转发。A 端临时断网后自动重连。若曾连接成功，重连碰到 C 尚未释放旧端口或转发确认超时，会额外退避重试至多 5 次；超过上限后需在 A 重新选择配置。B 的 SSH 命令若退出则需重新运行。
+- 中转端口占用：在 A 另选空闲配置。B 本地端口冲突时，仅替换 -L 的第一个端口和访问地址，例如 -L 127.0.0.1:24096:127.0.0.1:14096。
+- 认证失败：区分 SSH 主机/密钥错误与 OpenCode 固定密码错误；核对 B 连接的是同一配置的 C 端口。策略禁止远程连接时联系管理员。
+- 每次启用后可在 C 用 ss -lnt 查看中转端口，应只监听回环地址。

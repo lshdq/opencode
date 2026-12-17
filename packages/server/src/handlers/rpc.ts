@@ -1,14 +1,22 @@
 import { Rpc } from "@opencode/core/rpc"
 import { RpcError, RpcInternalError } from "@opencode/protocol/errors"
-import { Effect } from "effect"
+import { Effect, Predicate } from "effect"
 import { HttpApiBuilder } from "effect/http-api"
 import { Api } from "../api"
+import { ServerAuth } from "../auth"
 
 export const RpcHandler = HttpApiBuilder.group(Api, "server.rpc", (handlers) =>
   handlers.handle("rpc.call", ({ params, payload }) =>
     Effect.gen(function* () {
       const rpc = yield* Rpc.Service
       const output = yield* rpc.call(params.rpcID, params.method, payload.input)
+      if (
+        params.rpcID === "experimental.browser" &&
+        params.method === "tunnel.ticket" &&
+        Predicate.hasProperty(output, "ticket") &&
+        typeof output.ticket === "string"
+      )
+        return { output: yield* ServerAuth.bindTicket({ ...output, ticket: output.ticket }) }
       return output === undefined ? {} : { output }
     }).pipe(
       Effect.mapError((error) =>

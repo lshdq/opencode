@@ -6,7 +6,9 @@ import { Bus } from "@opencode/core/bus"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Automation } from "@opencode/core/automation"
 import { SessionSearchBuild } from "@opencode/core/session/search-build"
+import { Event } from "@opencode/schema/config"
 import { InstallationEvent } from "@opencode/schema/installation-event"
+import { LocationEvent } from "@opencode/schema/location-event"
 import { hasPtyConnectTicketURL } from "@opencode/protocol/groups/pty"
 import { hasPersistentPtyConnectTicketURL } from "@opencode/protocol/groups/persistent-pty"
 import { hasBrowserTunnelUpgrade } from "@opencode/protocol/groups/experimental/browser-tunnel"
@@ -14,7 +16,7 @@ import { hasMcpClientTicketURL } from "@opencode/protocol/groups/mcp"
 import { hasMachineFileTicketURL, isMachineLinkUpgrade } from "@opencode/protocol/groups/machine"
 import { isPairingConnectURL } from "@opencode/protocol/groups/server"
 import { Global } from "@opencode/util/global"
-import { Cause, Context, Effect, Exit, Latch, Layer, Option, Ref, Scope } from "effect"
+import { Cause, Context, Effect, Exit, Latch, Layer, Option, Ref, Scope, Stream } from "effect"
 import { HttpMiddleware, HttpRouter, HttpServerRequest, HttpServerResponse, UrlParams } from "effect/http"
 import { NetAddress } from "effect/net"
 import { createServer } from "node:http"
@@ -24,6 +26,7 @@ import { machinesEnabled } from "./handlers/machine"
 import { authorizedRequest, unauthorizedResponse } from "./middleware/authorization"
 import { REDACTED_URL_PARAMS, withoutParentSpan } from "./request-tracing"
 import { RemoteAccess } from "./remote-access"
+import { RemoteLease } from "./remote-lease"
 import { RequestSite } from "./request-site"
 import { createNodeRoutes } from "./routes"
 import { ServerInfo } from "./server-info"
@@ -81,9 +84,11 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   const application = yield* Ref.make(Option.none<App>())
   // Off until the routes are up, which is when the flag can be read.
   const machinesFlag = yield* Ref.make(Effect.succeed(false))
+  const lease = RemoteLease.make(hostname, options.autoLogin, password)
   const app = dispatch(
     password,
     options.autoLogin,
+    lease,
     status,
     application,
     machinesFlag,
@@ -118,6 +123,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
   const applicationScope = yield* Scope.fork(parentScope)
   yield* Effect.addFinalizer(() =>
     status.beginStopping.pipe(
+      Effect.andThen(lease.close),
       Effect.andThen(Ref.set(application, Option.none())),
       Effect.andThen(Effect.sync(() => bound.server.closeAllConnections())),
     ),
@@ -136,7 +142,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
         urls,
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
-    )
+    ).pipe(Effect.provideService(RemoteAccess.RecheckLease, lease.recheck))
     if (lifecycle) {
       yield* installRestartContinuity(Context.get(context, SessionRestart.Service)).pipe(
         Effect.provideService(Scope.Scope, applicationScope),
@@ -156,11 +162,18 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     yield* Ref.set(application, Option.some(Context.get(context, HttpRouter.HttpRouter).asHttpEffect()))
     yield* status.ready
     const bus = Context.get(context, Bus.Service)
+    const remoteAccessDenied = yield* RemoteAccess.make.pipe(Effect.provide(context))
+    // Keep the policy Location under observation through hot edits, integration changes and idle eviction.
+    yield* bus.subscribe([Event.Updated, LocationEvent.Shutdown]).pipe(
+      Stream.runForEach(() => lease.recheck),
+      Effect.forkIn(applicationScope, { startImmediately: true }),
+    )
     return {
       address: bound.http.address,
       shutdown: shutdown.await,
       /** Why managed policy turns off remote access, if it does. */
-      remoteAccessDenied: yield* RemoteAccess.make.pipe(Effect.provide(context)),
+      remoteAccessDenied,
+      remoteLease: lease.control(remoteAccessDenied),
       updateAvailable: (version: string) =>
         bus.publish(InstallationEvent.UpdateAvailable, { version }).pipe(Effect.asVoid),
       updated: (version: string) => bus.publish(InstallationEvent.Updated, { version }).pipe(Effect.asVoid),
@@ -220,6 +233,7 @@ function addressInUse(error: unknown) {
 function dispatch(
   password: string,
   autoLogin: boolean | undefined,
+  lease: ReturnType<typeof RemoteLease.make>,
   status: Status.Interface,
   application: Ref.Ref<Option.Option<App>>,
   machinesFlag: Ref.Ref<Effect.Effect<boolean>>,
@@ -250,6 +264,14 @@ function dispatch(
           hasPersistentPtyConnectTicketURL(url) ||
           hasMcpClientTicketURL(url))) ||
         ((request.method === "GET" || request.method === "HEAD") && hasMachineFileTicketURL(url)))
+    if (ready) {
+      const remote = yield* lease.match(request, ticket ? url : undefined)
+      if (remote)
+        return yield* app.value.pipe(
+          Effect.provideService(ServerAuth.Remote, remote.identity),
+          Effect.provideService(HttpServerRequest.HttpServerRequest, remote.request),
+        )
+    }
     if (
       !(url !== undefined && isPairingConnectURL(url)) &&
       (!ready ||

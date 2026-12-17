@@ -1,6 +1,6 @@
 export * as ServerAuth from "./auth"
 
-import { Context, Layer, Option, Redacted } from "effect"
+import { Context, Effect, Layer, Option, Redacted } from "effect"
 import { createHash, createHmac, timingSafeEqual } from "node:crypto"
 
 export type DecodedCredentials = {
@@ -17,6 +17,24 @@ export type Info = {
 // RFC 6265bis caps browser cookie Max-Age at 400 days.
 export const SESSION_COOKIE_SECONDS = 400 * 24 * 60 * 60
 export const FILE_TICKET_TTL_SECONDS = 60 * 60
+
+// Set by the Node listener for this request only. A ticket must still pass its endpoint's
+// normal checks; it never authenticates a request to the rest of the API.
+export const Remote = Context.Reference<
+  | {
+      readonly source: object
+      readonly credential: boolean
+      readonly active: () => boolean
+      readonly wrap: (ticket: string) => Effect.Effect<string>
+    }
+  | undefined
+>("@opencode/ServerAuth/Remote", { defaultValue: () => undefined })
+
+export const bindTicket = Effect.fnUntraced(function* <A extends { readonly ticket: string }>(issued: A) {
+  const remote = yield* Remote
+  if (!remote) return issued
+  return { ...issued, ticket: yield* remote.wrap(issued.ticket) }
+})
 
 export class Config extends Context.Service<Config, Info>()("@opencode/ServerAuthConfig") {
   static configLayer(input: Pick<Info, "password" | "autoLogin">) {

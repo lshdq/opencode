@@ -126,11 +126,13 @@ export const McpHandler = HttpApiBuilder.group(Api, "server.mcp", (handlers) =>
             return yield* new ForbiddenError({ message: "Invalid client MCP connect token request" })
           const location = yield* Location.Service
           return yield* response(
-            tickets.issue({
-              mcpClient: ctx.query.name,
-              directory: location.directory,
-              workspaceID: location.workspaceID,
-            }),
+            tickets
+              .issue({
+                mcpClient: ctx.query.name,
+                directory: location.directory,
+                workspaceID: location.workspaceID,
+              })
+              .pipe(Effect.flatMap(ServerAuth.bindTicket)),
           )
         }),
       )

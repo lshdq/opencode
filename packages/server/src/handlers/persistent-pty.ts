@@ -195,7 +195,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
           )
             return yield* new ForbiddenError({ message: "Invalid persistent PTY connect token request" })
           yield* pty.get(ctx.params.ptyID).pipe(mapTerminalError)
-          return { data: yield* tickets.issue({ ptyID: ctx.params.ptyID }) }
+          return { data: yield* tickets.issue({ ptyID: ctx.params.ptyID }).pipe(Effect.flatMap(ServerAuth.bindTicket)) }
         }),
       )
       .handleRaw(

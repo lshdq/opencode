@@ -99,11 +99,13 @@ export const PtyHandler = HttpApiBuilder.group(Api, "server.pty", (handlers) =>
           const location = yield* Location.Service
           yield* pty.get(ctx.params.ptyID).pipe(Effect.catchTag("Pty.NotFoundError", () => notFound(ctx.params.ptyID)))
           return yield* response(
-            tickets.issue({
-              ptyID: ctx.params.ptyID,
-              directory: location.directory,
-              workspaceID: location.workspaceID,
-            }),
+            tickets
+              .issue({
+                ptyID: ctx.params.ptyID,
+                directory: location.directory,
+                workspaceID: location.workspaceID,
+              })
+              .pipe(Effect.flatMap(ServerAuth.bindTicket)),
           )
         }),
       )

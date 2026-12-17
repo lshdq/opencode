@@ -72,6 +72,7 @@ import { DialogStatus } from "./component/dialog-status"
 import { DialogConfig } from "./component/dialog-config"
 import { DialogDebug } from "./component/dialog-debug"
 import { DialogPair } from "./component/dialog-pair"
+import { DialogRemote, type RemoteControl } from "./component/dialog-remote"
 import { DialogHighlights } from "./component/dialog-highlights"
 import { claim } from "./util/highlights"
 import { DialogThemeList } from "./component/dialog-theme-list"
@@ -193,6 +194,7 @@ export type TuiInput = {
   server: {
     endpoint: Endpoint
     local?: boolean
+    remote?: RemoteControl
     service?: {
       reconnect: (signal: AbortSignal) => Promise<Endpoint>
       restart: () => Promise<void>
@@ -453,7 +455,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                                                   packages={input.packages}
                                                                                   directories={pluginDirectories}
                                                                                 >
-                                                                                  <App />
+                                                                                  <App remote={input.server.remote} />
                                                                                 </PluginProvider>
                                                                               </MediaProvider>
                                                                             </PanelProvider>
@@ -508,7 +510,8 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   })
 })
 
-function App() {
+function App(props: { remote?: RemoteControl }) {
+  const remote = props.remote
   const app = useTuiApp()
   const startup = useTuiStartup()
   const config = useConfig()
@@ -1125,6 +1128,17 @@ function App() {
         },
         category: "System",
       },
+      ...(remote
+        ? [
+            {
+              name: "server.remote",
+              title: "Manage SSH remote access",
+              slash: { name: "remote" },
+              run: () => dialog.replace(() => <DialogRemote remote={remote} />),
+              category: "System",
+            },
+          ]
+        : []),
       ...(client.restart
         ? [
             {

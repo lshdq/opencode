@@ -53,7 +53,7 @@ export function singleSearchParam(
   return typeof value === "string" && value !== "" ? value : undefined
 }
 
-function credentialFromRequest(request: HttpServerRequest.HttpServerRequest) {
+export function credentialFromRequest(request: HttpServerRequest.HttpServerRequest) {
   const token = queryParam(request.url, AUTH_TOKEN_QUERY)
   if (token) return decodeCredential(token)
   const match = /^Basic\s+(.+)$/i.exec(request.headers.authorization ?? "")
@@ -78,11 +78,16 @@ export function unauthorizedResponse(request: HttpServerRequest.HttpServerReques
   )
 }
 
-export function authorizedRequest(request: HttpServerRequest.HttpServerRequest, config: ServerAuth.Info) {
-  return credentialFromRequest(request).pipe(
-    Effect.map((credential) => ServerAuth.authorized(credential, config) || authorizedSessionCookie(request, config)),
+export const authorizedRequest = Effect.fnUntraced(function* (
+  request: HttpServerRequest.HttpServerRequest,
+  config: ServerAuth.Info,
+) {
+  const remote = yield* ServerAuth.Remote
+  if (remote?.credential) return remote.source === request.source && remote.active()
+  return (
+    ServerAuth.authorized(yield* credentialFromRequest(request), config) || authorizedSessionCookie(request, config)
   )
-}
+})
 
 /** Whether the request signs in with a session a pairing link issued rather than the server password, which wins. */
 export function pairedRequest(request: HttpServerRequest.HttpServerRequest, config: ServerAuth.Info) {

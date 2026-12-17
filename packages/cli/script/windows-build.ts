@@ -51,10 +51,11 @@ await mkdir(parent, { recursive: true })
 const output = path.join(parent, id)
 await mkdir(output) // Never reuse a previous build directory.
 await Bun.write(path.join(output, "source.diff"), diff)
+const webUI = process.argv.includes("--with-web-ui")
 const args = [
   "script/build.ts",
   "--single",
-  "--skip-web-ui",
+  ...(webUI ? [] : ["--skip-web-ui"]),
   "--skip-install",
   `--outdir=${path.join(output, "compiled")}`,
 ]
@@ -84,7 +85,7 @@ const metadata = {
   bunSha256: await sha256(process.execPath),
   builtAt: new Date().toISOString(),
   args,
-  webUI: false,
+  webUI,
 }
 await Bun.write(path.join(output, "build-metadata.json"), JSON.stringify(metadata, null, 2) + "\n")
 console.log(`Build: ${output}`)

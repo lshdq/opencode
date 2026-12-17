@@ -8,8 +8,10 @@ import { Mcp } from "@opencode/core/mcp/index"
 import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
 import { McpTool } from "@opencode/core/tool/mcp"
+import { Global } from "@opencode/util/global"
 import { Context, Effect, Exit, Layer, Schedule, Scope } from "effect"
 import { HttpRouter, HttpServer } from "effect/http"
+import { createHash } from "node:crypto"
 import { createServer } from "node:http"
 import path from "node:path"
 import { connectClientMcp } from "../../client/src/mcp"
@@ -311,6 +313,49 @@ it.live(
       expect(state.code).toBe(1011)
     }),
   20_000,
+)
+
+it.live("revokes SSH WebSockets and unused browser tickets without detaching the local client", () =>
+  Effect.gen(function* () {
+    const server = yield* ServerProcess.start<never, never>({
+      port: 0,
+      password: "secret",
+      database: { path: ":memory:" },
+      models: { fetch: false },
+      config: { project: false },
+      fs: { filewatcher: false },
+    })
+    yield* server.remoteLease.enable({ id: "ssh", passwordDigest: createHash("sha256").update("remote").digest("hex") })
+    const base = HttpServer.formatAddress(server.address)
+    const remote = btoa("opencode:remote")
+    const url = (query: Record<string, string>) => {
+      const url = new URL("/api/experimental/client-mcp", base)
+      url.protocol = "ws:"
+      url.search = new URLSearchParams({ "location[directory]": Global.Path.config, ...query }).toString()
+      return url
+    }
+    const token = Effect.promise(async () => {
+      const endpoint = new URL("/api/experimental/client-mcp/token", base)
+      endpoint.search = url({ name: "web" }).search
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { authorization: `Basic ${remote}`, "x-opencode-ticket": "1" },
+      })
+      expect(response.status).toBe(200)
+      return ((await response.json()) as { data: { ticket: string } }).data.ticket
+    })
+    const direct = yield* connectClient(url({ name: "direct", auth_token: remote }))
+    const local = yield* connectClient(url({ name: "local" }), { authorization })
+    const web = yield* connectClient(url({ name: "web", ticket: yield* token }))
+    const unused = yield* token
+    yield* until(() => direct.state.initialized && local.state.initialized && web.state.initialized)
+    yield* server.remoteLease.disable("ssh")
+    yield* until(() => direct.state.closed && web.state.closed)
+    const stale = yield* connectClient(url({ name: "web", ticket: unused }))
+    yield* until(() => stale.state.closed)
+    expect(stale.state.open).toBeFalse()
+    expect(local.state.closed).toBeFalse()
+  }),
 )
 
 it.live(

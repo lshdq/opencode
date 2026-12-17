@@ -1,14 +1,77 @@
 import { expect } from "bun:test"
 import { Effect } from "effect"
 import { HttpServer } from "effect/http"
+import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { OpenCode } from "../../client/src/promise/index"
+import { fakeDaemon } from "../../core/test/fixture/persistent-pty-daemon"
 import { it } from "../../core/test/lib/effect"
 import { ServerProcess } from "../src/process"
+import { upgradeStatus } from "./fixture/server"
 
 const live = process.platform === "win32" ? it.live.skip : it.live
+
+it.live("revokes unused SSH tickets for both PTY transports but preserves local tickets", () =>
+  Effect.gen(function* () {
+    const daemon = yield* fakeDaemon()
+    const location = { directory: daemon.options.root }
+    const server = yield* ServerProcess.start<never, never>({
+      port: 0,
+      password: "secret",
+      database: { path: ":memory:" },
+      pty: daemon.options,
+      models: { fetch: false },
+      config: { ...location, project: false },
+      fs: { filewatcher: false },
+    })
+    const base = HttpServer.formatAddress(server.address)
+    const client = (password: string) =>
+      OpenCode.make({ baseUrl: base, headers: { authorization: `Basic ${btoa(`opencode:${password}`)}` } })
+    const local = client("secret")
+    const remote = client("remote")
+    // Exited PTYs still accept upgrades, so no interactive shell or platform-specific commands are needed.
+    const pty = yield* Effect.promise(() =>
+      local.pty.create({ location, command: process.execPath, args: ["--version"] }),
+    )
+    const persistent = yield* Effect.promise(() =>
+      local.experimental.persistentPty.create({
+        sessionID: "ses_ssh_ticket",
+        cwd: location.directory,
+        args: [],
+        title: "ssh",
+        env: {},
+      }),
+    )
+    const issue = (api: typeof local) =>
+      Effect.promise(async () => {
+        const token = await api.pty.connect.token({ location, ptyID: pty.data.id, "x-opencode-ticket": "1" })
+        const persistentToken = await api.experimental.persistentPty.connectToken({
+          ptyID: persistent.id,
+          "x-opencode-ticket": "1",
+        })
+        const ordinary = new URL(`/api/pty/${pty.data.id}/connect`, base)
+        ordinary.searchParams.set("location[directory]", location.directory)
+        ordinary.searchParams.set("ticket", token.data.ticket)
+        const persistentURL = new URL(`/api/experimental/persistent-pty/${persistent.id}/connect`, base)
+        persistentURL.searchParams.set("ticket", persistentToken.ticket)
+        return { ordinary, persistent: persistentURL }
+      })
+    yield* server.remoteLease.enable({ id: "ssh", passwordDigest: createHash("sha256").update("remote").digest("hex") })
+    const active = yield* issue(remote)
+    expect(yield* upgradeStatus(active.ordinary)).toBe(101)
+    expect(yield* upgradeStatus(active.persistent)).toBe(101)
+
+    const unused = yield* issue(remote)
+    const original = yield* issue(local)
+    yield* server.remoteLease.disable("ssh")
+    expect(yield* upgradeStatus(unused.ordinary)).toBe(403)
+    expect(yield* upgradeStatus(unused.persistent)).toBe(403)
+    expect(yield* upgradeStatus(original.ordinary)).toBe(101)
+    expect(yield* upgradeStatus(original.persistent)).toBe(101)
+  }),
+)
 
 live(
   "PTY websocket preserves replay, text and binary input, resize, reconnect, and exit",

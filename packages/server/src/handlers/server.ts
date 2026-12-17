@@ -16,6 +16,8 @@ export const ServerHandler = HttpApiBuilder.group(Api, "server.server", (handler
     const auth = yield* ServerAuth.Config
     const denied = yield* RemoteAccess.make
     const allowed = Effect.gen(function* () {
+      if (yield* ServerAuth.Remote)
+        return yield* new ForbiddenError({ message: "Temporary remote access cannot pair devices" })
       const message = yield* denied
       if (message !== undefined) return yield* new ForbiddenError({ message })
     })

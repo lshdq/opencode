@@ -6,10 +6,14 @@ import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { ManagedPolicy } from "@opencode/core/managed-policy"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Global } from "@opencode/util/global"
-import { Effect, Option } from "effect"
+import { Context, Effect, Option } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { ServerAuth } from "./auth"
 import { pairedRequest } from "./middleware/authorization"
+
+export const RecheckLease = Context.Reference<Effect.Effect<void>>("@opencode/RemoteAccess/RecheckLease", {
+  defaultValue: () => Effect.void,
+})
 
 /**
  * Reads the `experimental.server.pair` statement denying remote access, if any. Managed policy is server-wide, so it is
@@ -27,9 +31,8 @@ export const make = Effect.gen(function* () {
   )
 })
 
-// Requests from other machines and from paired devices are refused while the policy denies remote access. Tunnel
-// traffic arrives over loopback, so a device on the tunnel is stopped by its paired session, and the tunnel itself
-// does not start.
+// Tunnel traffic arrives over loopback. Recheck policy for paired sessions and temporary
+// SSH credentials (including their tickets) even if the tunnel was allowed when it started.
 export const layer = HttpRouter.middleware(
   Effect.gen(function* () {
     const auth = yield* ServerAuth.Config
@@ -37,8 +40,10 @@ export const layer = HttpRouter.middleware(
     return (effect) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest
-        if (!remotePeer(request) && !(yield* pairedRequest(request, auth))) return yield* effect
+        const remote = yield* ServerAuth.Remote
+        if (!remote && !remotePeer(request) && !(yield* pairedRequest(request, auth))) return yield* effect
         const message = yield* denied
+        if (remote && !remote.active()) return HttpServerResponse.empty({ status: 401 })
         if (message === undefined) return yield* effect
         return HttpServerResponse.jsonUnsafe({ _tag: "ForbiddenError", message }, { status: 403 })
       })

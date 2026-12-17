@@ -17,6 +17,8 @@ import { ServiceConfig } from "./services/service-config"
 import { RetainedImage } from "./services/retained-image"
 import { ServiceRegistration } from "./services/service-registration"
 import { RemoteTunnel } from "./services/remote-tunnel"
+import { serveRemote } from "./services/remote-control"
+import { capturePasswords } from "./services/ssh-remote-config"
 import { WebUi } from "./services/web-ui"
 import { databaseOptions } from "./database-path"
 
@@ -80,6 +82,9 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
       if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
       // Desktop can launch the service directly without injecting its saved environment.
       Object.assign(process.env, ServiceConfig.processEnv(config.env))
+      // Reserve the prefix before importing the server or starting plugins, even for
+      // a shared service launched from a shell that has standalone credentials set.
+      const passwords = capturePasswords()
       // Keep a package-manager or curl install replaceable while the service runs; Desktop updates its own copy.
       if (options.mode === "service" && process.platform === "win32" && RetainedImage.installed(global.home))
         yield* RetainedImage.retain(global.cache, "service")
@@ -228,6 +233,21 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
       const url = HttpServer.formatAddress(server.address)
       console.log(options.mode === "stdio" ? JSON.stringify({ url }) : `server listening on ${url}`)
       if (foreground && !environmentPassword) console.log(`server password ${password}`)
+      if (
+        options.mode === "stdio" &&
+        hostname === "127.0.0.1" &&
+        !autoLogin &&
+        NetAddress.isInetAddress(server.address)
+      ) {
+        const { createRemote } = yield* Effect.promise(() => import("./services/ssh-remote"))
+        const port = server.address.port
+        return yield* serveRemote({
+          stdin: process.stdin,
+          stdout: process.stdout,
+          create: (notify) =>
+            createRemote({ directory: global.config, port, passwords, lease: server.remoteLease, notify }),
+        })
+      }
       return yield* options.mode === "service"
         ? server.shutdown
         : options.mode === "stdio"

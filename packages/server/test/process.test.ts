@@ -1,10 +1,12 @@
 import { expect } from "bun:test"
-import { Cause, Effect, Exit } from "effect"
+import { Cause, Effect, Exit, Fiber, Latch } from "effect"
+import { createHash } from "node:crypto"
 import { createConnection } from "node:net"
 import { HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { it } from "../../core/test/lib/effect"
 import { ServerAuth } from "../src/auth"
 import { ServerProcess } from "../src/process"
+import { RemoteLease } from "../src/remote-lease"
 
 it.live("authenticates API requests behind the frontend transform while allowing browser preflight", () =>
   Effect.gen(function* () {
@@ -181,6 +183,90 @@ it.live("allows unauthenticated requests only for explicitly enabled loopback au
     })
     const response = yield* Effect.promise(() => fetch(new URL("/api/info", HttpServer.formatAddress(server.address))))
     expect(response.status).toBe(200)
+    expect((yield* server.remoteLease.enable(lease("unsafe")).pipe(Effect.flip)).message).toContain("auto-login")
+  }),
+)
+
+function lease(password: string) {
+  return { id: crypto.randomUUID(), passwordDigest: createHash("sha256").update(password).digest("hex") }
+}
+
+it.effect("refuses non-loopback SSH leases and stops pending authorization before policy returns", () =>
+  Effect.gen(function* () {
+    const input = lease("remote")
+    const unsafe = RemoteLease.make("0.0.0.0", false, "secret").control(Effect.succeed(undefined))
+    expect((yield* unsafe.enable(input).pipe(Effect.flip)).message).toContain("127.0.0.1")
+    const policy = yield* Latch.make()
+    const control = RemoteLease.make("127.0.0.1", false, "secret").control(policy.await.pipe(Effect.as(undefined)))
+    const pending = yield* Effect.forkChild(Effect.isFailure(control.enable(input)), { startImmediately: true })
+    yield* control.disable(input.id)
+    yield* policy.open
+    expect(yield* Fiber.join(pending)).toBeTrue()
+  }),
+)
+
+it.live("limits SSH credentials and their event streams to one listener and one active lease", () =>
+  Effect.gen(function* () {
+    const start = ServerProcess.start<never, never>({
+      port: 0,
+      password: "secret",
+      database: { path: ":memory:" },
+      models: { fetch: false },
+      fs: { filewatcher: false },
+      config: { project: false },
+    })
+    const server = yield* start
+    const other = yield* start
+    const base = HttpServer.formatAddress(server.address)
+    const basic = (password: string, user = "opencode") =>
+      `Basic ${Buffer.from(`${user}:${password}`).toString("base64")}`
+    const local = basic("secret")
+    const remote = basic("工作:1")
+    const first = lease("工作:1")
+    const second = lease("other")
+    const request = (authorization: string, path = "/api/info", host = base) =>
+      Effect.promise(() =>
+        fetch(new URL(path, host), { headers: { authorization }, method: path === "/api/pair" ? "POST" : "GET" }),
+      )
+    expect((yield* request(remote)).status).toBe(401)
+    for (const input of [lease(""), lease("secret"), { id: "invalid", passwordDigest: "bad" }])
+      expect(yield* Effect.isFailure(server.remoteLease.enable(input))).toBeTrue()
+    yield* server.remoteLease.enable(first)
+    yield* other.remoteLease.enable(second)
+    expect((yield* request(remote)).status).toBe(200)
+    expect((yield* request(basic("工作:1", "guest"))).status).toBe(401)
+    expect((yield* request(basic("wrong"))).status).toBe(401)
+    expect((yield* request(remote, "/api/info", HttpServer.formatAddress(other.address))).status).toBe(401)
+    expect((yield* request(remote, "/api/pair")).status).toBe(403)
+    expect((yield* request(remote, "/auth/connect/code")).status).toBe(403)
+    expect((yield* request(local, "/api/pair")).status).toBe(200)
+
+    const subscribe = Effect.fnUntraced(function* (authorization: string) {
+      const response = yield* request(authorization, "/api/event")
+      const reader = response.body?.getReader()
+      if (!reader) return yield* Effect.die(new Error("Missing event stream"))
+      yield* Effect.addFinalizer(() => Effect.promise(() => reader.cancel().catch(() => {})))
+      yield* Effect.promise(() => readUntil(reader, "server.connected"))
+      return reader
+    })
+    const reader = yield* subscribe(remote)
+    const preserved = yield* subscribe(local)
+    yield* server.remoteLease.enable(second)
+    yield* server.remoteLease.disable(first.id)
+    // Plugin updates can already be in flight. Drain them until the socket closes or resets.
+    yield* Effect.promise(async () => {
+      while (true) {
+        const next = await reader.read().catch(() => undefined)
+        if (!next || next.done) return
+      }
+    })
+    yield* server.updated("2.0.0")
+    yield* Effect.promise(() => readUntil(preserved, "installation.updated"))
+    expect((yield* request(remote)).status).toBe(401)
+    expect((yield* request(basic("other"))).status).toBe(200)
+    yield* server.remoteLease.disable(second.id)
+    expect((yield* request(basic("other"))).status).toBe(401)
+    expect((yield* request(local)).status).toBe(200)
   }),
 )
 

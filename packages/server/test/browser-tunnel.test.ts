@@ -11,45 +11,30 @@ import {
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Deferred, Effect, Fiber, Schedule, Stream } from "effect"
 import { HttpClient, HttpClientRequest, HttpServer } from "effect/http"
+import { createHash } from "node:crypto"
 import { once } from "node:events"
-import { connect } from "node:net"
 import { OpenCode } from "../../client/src/effect/index"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { Browser } from "../../plugin-browser/src/rpc"
 import { BrowserTunnelHost, StreamWire } from "../../plugin-browser/src/stream"
 import { ServerProcess } from "../src/process"
+import { upgradeStatus } from "./fixture/server"
 
 const authHeader = `Basic ${btoa("opencode:secret")}`
 
-// Refusals are HTTP responses. Reading them before any WebSocket exists avoids runtime-specific WS error events.
-const upgradeStatus = (url: URL, headers: Record<string, string>) =>
-  Effect.promise(async () => {
-    const socket = connect(Number(url.port), url.hostname)
-    try {
-      socket.write(
-        [
-          `GET ${url.pathname}${url.search} HTTP/1.1`,
-          `Host: ${url.host}`,
-          "Connection: Upgrade",
-          "Upgrade: websocket",
-          "Sec-WebSocket-Version: 13",
-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
-          ...Object.entries(headers).map(([key, value]) => `${key}: ${value}`),
-          "",
-          "",
-        ].join("\r\n"),
-      )
-      let response = ""
-      for await (const chunk of socket) {
-        response += chunk.toString("latin1")
-        if (response.includes("\r\n")) return Number(response.split(" ", 2)[1])
-      }
-      throw new Error("Upgrade ended without an HTTP response")
-    } finally {
-      socket.destroy()
-    }
-  })
+const openTunnel = Effect.fnUntraced(function* (url: URL, headers: Record<string, string>) {
+  const socket = yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      const ws = new URL(url)
+      ws.protocol = "ws:"
+      return new WebSocket(ws, { headers })
+    }),
+    (ws) => Effect.sync(() => ws.terminate()),
+  )
+  yield* Effect.promise(() => once(socket, "open"))
+  return socket
+})
 
 const echoServer = Effect.acquireRelease(
   Effect.sync(() =>
@@ -99,7 +84,15 @@ const bootServer = (enabled = true) =>
       }),
     )
     const session = yield* client.session.create({ location })
-    return { base, directory, client, location, rpc: client.rpc(Browser.Definition), sessionID: session.id }
+    return {
+      base,
+      directory,
+      client,
+      location,
+      rpc: client.rpc(Browser.Definition),
+      sessionID: session.id,
+      remoteLease: server.remoteLease,
+    }
   }).pipe(Effect.provide(NodeHttpClient.layerNodeHttp))
 
 const attachBrowser = (env: Effect.Success<ReturnType<typeof bootServer>>, connectionID: string) =>
@@ -166,15 +159,7 @@ it.live(
       yield* Effect.promise(() => info.text())
 
       // Native WS only on the successful path. After the HTTP attach request ends, this socket still owns the attachment.
-      const socket = yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          const ws = new URL(url)
-          ws.protocol = "ws:"
-          return new WebSocket(ws, { headers })
-        }),
-        (ws) => Effect.sync(() => ws.terminate()),
-      )
-      yield* Effect.promise(() => once(socket, "open"))
+      const socket = yield* openTunnel(url, headers)
       expect(yield* upgradeStatus(url, headers)).toBe(403)
       yield* Fiber.interrupt(first.attachFiber)
       const echo = yield* echoServer
@@ -215,6 +200,49 @@ it.live(
       expect(code).toBe(BrowserTunnelHost.CLOSE_ATTACHMENT_REPLACED)
       expect(yield* upgradeStatus(url, { ...headers, [BROWSER_TUNNEL_TICKET_HEADER]: unused.ticket })).toBe(403)
       yield* Fiber.interrupt(next.attachFiber)
+    }),
+  20_000,
+)
+
+it.live(
+  "SSH leases revoke browser RPC tickets and upgraded tunnels without invalidating local tickets",
+  () =>
+    Effect.gen(function* () {
+      const env = yield* bootServer()
+      const input = { sessionID: env.sessionID, connectionID: "ssh", protocol: 1 } as const
+      const attachment = yield* attachBrowser(env, input.connectionID)
+      const url = new URL(BROWSER_TUNNEL_PATH, env.base)
+      url.searchParams.set("location[directory]", env.directory)
+      const headers = (ticket: string) => ({
+        [BROWSER_TUNNEL_SESSION_HEADER]: env.sessionID,
+        [BROWSER_TUNNEL_CONNECTION_HEADER]: input.connectionID,
+        [BROWSER_TUNNEL_PROTOCOL_HEADER]: "1",
+        [BROWSER_TUNNEL_TICKET_HEADER]: ticket,
+      })
+      const remote = env.rpc["tunnel.ticket"](input, {
+        location: env.location,
+        headers: { authorization: `Basic ${btoa("opencode:remote")}` },
+      })
+      const passwordDigest = createHash("sha256").update("remote").digest("hex")
+      yield* env.remoteLease.enable({ id: "first", passwordDigest })
+      const unused = yield* remote
+      const local = yield* env.rpc["tunnel.ticket"](input, { location: env.location })
+      yield* env.remoteLease.disable("first")
+      // No socket has closed or attachment changed: only the lease can have invalidated this ticket.
+      expect(yield* upgradeStatus(url, headers(unused.ticket))).toBe(403)
+      yield* openTunnel(url, headers(local.ticket))
+
+      // A new stream supersedes the local one on the same attachment. Only the ticket header authenticates it.
+      yield* env.remoteLease.enable({ id: "second", passwordDigest })
+      expect(yield* upgradeStatus(url, headers(unused.ticket))).toBe(403)
+      const fresh = yield* remote
+      const socket = yield* openTunnel(url, headers(fresh.ticket))
+      expect(yield* upgradeStatus(url, headers(fresh.ticket))).toBe(403)
+      expect(socket.readyState).toBe(WebSocket.OPEN)
+      const closed = once(socket, "close")
+      yield* env.remoteLease.disable("second")
+      yield* Effect.promise(() => closed).pipe(Effect.timeout("5 seconds"))
+      yield* Fiber.interrupt(attachment.attachFiber)
     }),
   20_000,
 )

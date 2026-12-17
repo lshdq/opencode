@@ -552,7 +552,8 @@ export const makeMachine = Effect.gen(function* () {
       // Without a password the read takes no credentials, so the URL needs no ticket.
       const issued = ServerAuth.required(auth) ? ServerAuth.issueFileTicket(auth, text) : undefined
       if (!issued) return { data: { url: `${MACHINE_FILE_READ_PATH}?${new URLSearchParams({ path: text })}` } }
-      const query = new URLSearchParams({ path: text, [MACHINE_FILE_TICKET_QUERY]: issued.ticket })
+      const bound = yield* ServerAuth.bindTicket(issued)
+      const query = new URLSearchParams({ path: text, [MACHINE_FILE_TICKET_QUERY]: bound.ticket })
       return { data: { url: `${MACHINE_FILE_READ_PATH}?${query}`, expires: issued.expires } }
     }),
     fileRead: Effect.fn("MachineHandler.fileRead")(function* (

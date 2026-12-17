@@ -5,7 +5,8 @@ param(
     [switch]$BuildOnly,
     [switch]$NoDeploy,
     [switch]$SkipInstall,
-    [string]$DeployRoot = 'D:\Program\opencode'
+    [string]$DeployRoot = 'D:\Program\opencode',
+    [switch]$WithWebUI
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -17,5 +18,6 @@ $arguments = @((Join-Path $PSScriptRoot 'windows-build.ts'), "--deploy-root=$Dep
 if ($BuildOnly) { $arguments += '--build-only' }
 if ($NoDeploy) { $arguments += '--no-deploy' }
 if ($SkipInstall) { $arguments += '--skip-install' }
+if ($WithWebUI) { $arguments += '--with-web-ui' }
 & $Bun @arguments
 if ($LASTEXITCODE -ne 0) { throw "Windows build failed (exit $LASTEXITCODE)" }

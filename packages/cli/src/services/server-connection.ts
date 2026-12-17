@@ -4,6 +4,7 @@ import { OPENCODE_VERSION } from "../version"
 import { Effect, Option, Redacted } from "effect"
 import { Server, Standalone } from "../commands/commands"
 import { Env } from "../env"
+import type { RemoteControl } from "./remote-control"
 import { ServiceConfig } from "./service-config"
 import { start } from "./standalone"
 import { errorMessage } from "../util/error"
@@ -11,6 +12,8 @@ import { errorMessage } from "../util/error"
 export type Args = {
   readonly server?: string
   readonly standalone?: boolean
+  /** Only supplied by the TUI when --standalone was explicitly requested. */
+  readonly remotePasswords?: ReadonlyMap<string, string>
   readonly mismatch?: "replace" | "ignore" | "error"
   /** Start the background service when none is running. When false, use a standalone server instead. */
   readonly autostart?: boolean
@@ -19,6 +22,7 @@ export type Args = {
 
 export type Resolved = {
   readonly endpoint: Endpoint
+  readonly remote?: RemoteControl
   readonly service?: ReturnType<typeof managedService>
   /** A private server started for this command alone. */
   readonly standalone?: boolean
@@ -49,7 +53,8 @@ export const resolve = Effect.fn("cli.server-connection.resolve")(function* (arg
     return { endpoint } satisfies Resolved
   }
   if (standalone || (yield* ServiceConfig.read()).disabled === true) {
-    return { endpoint: yield* start(), standalone: true } satisfies Resolved
+    const { remote, ...endpoint } = yield* start({ remotePasswords: standalone ? args.remotePasswords : undefined })
+    return { endpoint, remote, standalone: true } satisfies Resolved
   }
 
   const mismatch = args.mismatch ?? "ignore"

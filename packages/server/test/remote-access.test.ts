@@ -1,5 +1,7 @@
 import { expect } from "bun:test"
-import { Context, Effect, Layer, Option } from "effect"
+import { createHash } from "node:crypto"
+import path from "node:path"
+import { Context, Effect, Fiber, Layer, Option } from "effect"
 import { HttpEffect, HttpRouter, HttpServer, HttpServerRequest } from "effect/http"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
@@ -79,18 +81,71 @@ it.live("remote access works without the policy", () =>
   }),
 )
 
-it.live("the server process reports the policy so the CLI skips the remote access tunnel", () =>
-  Effect.gen(function* () {
-    const tmp = yield* tmpdirScoped("opencode-remote-access-")
-    const server = yield* ServerProcess.start<never, never>({
-      hostname: "127.0.0.1",
-      port: 0,
-      password: "secret",
-      database: { path: ":memory:" },
-      models: { fetch: false },
-      fs: { filewatcher: false },
-      config: { directory: tmp.path, project: false, content: deny },
-    })
-    expect(yield* server.remoteAccessDenied).toBe(message)
-  }),
-)
+for (const change of ["location.reload", "config.updated"]) {
+  it.live(`${change} revokes existing SSH event streams before any new remote request`, () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped("opencode-remote-access-")
+      const server = yield* ServerProcess.start<never, never>({
+        hostname: "127.0.0.1",
+        port: 0,
+        password: "secret",
+        database: { path: ":memory:" },
+        models: { fetch: false },
+        fs: { filewatcher: false },
+        config: { directory: tmp.path, project: false },
+      })
+      const base = HttpServer.formatAddress(server.address)
+      const lease = { id: "ssh", passwordDigest: createHash("sha256").update("remote").digest("hex") }
+      const request = (authorization: string, route = "/api/info") =>
+        Effect.promise(() => fetch(new URL(route, base), { headers: { authorization } }))
+      const remote = `Basic ${btoa("opencode:remote")}`
+      yield* server.remoteLease.check
+      expect((yield* request(remote)).status).toBe(401)
+      yield* server.remoteLease.enable(lease)
+      const waiting = yield* Effect.forkChild(server.remoteLease.revoked(lease.id), { startImmediately: true })
+      const stream = yield* request(remote, "/api/event")
+      expect(stream.status).toBe(200)
+      const reader = stream.body?.getReader()
+      if (!reader) return yield* Effect.die(new Error("Missing event stream"))
+      yield* Effect.addFinalizer(() => Effect.promise(() => reader.cancel().catch(() => {})))
+      const received = (value: string) =>
+        Effect.promise(async () => {
+          const decoder = new TextDecoder()
+          let data = ""
+          while (true) {
+            const next = await reader.read().catch(() => undefined)
+            if (!next || next.done) return false
+            data += decoder.decode(next.value, { stream: true })
+            if (data.includes(value)) return true
+          }
+        })
+      expect(yield* received("server.connected")).toBeTrue()
+
+      yield* Effect.promise(() => Bun.write(path.join(tmp.path, "opencode.json"), deny))
+      const changed = yield* Effect.promise(() => {
+        if (change === "location.reload")
+          return fetch(new URL("/api/location/reload", base), { method: "POST", headers: { authorization: password } })
+        // A real config patch reloads the edited document and publishes config.updated without rebuilding Locations.
+        const url = new URL("/api/experimental/config", base)
+        url.searchParams.set("location[directory]", tmp.path)
+        return fetch(url, {
+          method: "PATCH",
+          headers: { authorization: password, "content-type": "application/json" },
+          body: JSON.stringify({ experimental: { mcp_apps: true } }),
+        })
+      })
+      expect(changed.status).toBe(204)
+      // A hot update goes through the asynchronous bus. A full reload must have finished revocation by its 204.
+      if (change === "config.updated") yield* Fiber.join(waiting)
+      yield* server.updated("9.8.7")
+      expect(yield* received("9.8.7")).toBeFalse()
+      if (change === "location.reload") yield* Fiber.join(waiting)
+      yield* server.remoteLease.revoked(lease.id)
+      expect(yield* server.remoteAccessDenied).toBe(message)
+      expect((yield* request(remote)).status).toBe(401)
+      expect((yield* request(password)).status).toBe(200)
+      expect((yield* server.remoteLease.check.pipe(Effect.flip)).message).toBe(message)
+      expect((yield* server.remoteLease.enable(lease).pipe(Effect.flip)).message).toBe(message)
+    }),
+  )
+}
