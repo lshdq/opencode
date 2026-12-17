@@ -19,8 +19,8 @@ import { errorMessage } from "../../util/error"
 
 export default Runtime.handler(Commands, (input) =>
   Effect.gen(function* () {
-    // Only pass these to the explicit standalone child, never to TUI plugins or other subprocesses.
-    const passwords = capturePasswords()
+    // Clear the environment before TUI plugins or unrelated subprocesses can inherit these credentials.
+    const remotePasswords = capturePasswords()
     const requestedDirectory = Option.getOrUndefined(input.directory)
     const requestedServer = Option.getOrUndefined(input.server)
     if (requestedDirectory !== undefined) {
@@ -51,7 +51,7 @@ export default Runtime.handler(Commands, (input) =>
     const server = yield* ServerConnection.resolve({
       server: requestedServer,
       standalone: input.standalone,
-      remotePasswords: input.standalone ? passwords : undefined,
+      remotePasswords,
       mismatch: "replace",
       onStart: (reason, previousVersion) => {
         Queue.offerUnsafe(serviceStarts, { reason, previousVersion })

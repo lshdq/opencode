@@ -33,10 +33,13 @@ Host my-server
 ```powershell
 $env:OPENCODE_REMOTE_PASSWORD_1 = Read-Host '工作1密码' -MaskInput
 $env:OPENCODE_REMOTE_PASSWORD_2 = Read-Host '工作2密码' -MaskInput
-opencode --standalone
 ```
 
-在运行任务的 TUI 中输入 /remote，选一组配置。另一个实例可选另一组。A 本地端口仍随机，任务和会话无需重启。环境变量在启动时提供，修改后要在新实例使用。只在连接成功后使用对应端口。
+在同一终端启动 TUI：如果已全局关闭共享服务，直接运行 `opencode`；否则运行 `opencode --standalone`。启动 TUI 时，客户端只向它自己启动的独立服务传递远程密码。使用共享服务或通过 `--server` 连接已有服务时，不提供 `/remote` 命令。
+
+在运行任务的 TUI 中输入 `/remote`，选择一组配置后才会建立 SSH 隧道。缺少 `remote.jsonc` 时会提示配置；未设置对应的密码环境变量时无法连接。环境变量在启动时提供，修改后要在新实例使用。
+
+另一个实例可选另一组。A 本地端口仍随机，任务和会话无需重启。只在连接成功后使用对应端口。
 
 ## 3. 在 B 上连接
 从 A 的菜单复制 B 端命令，或手动运行以下命令并保持窗口打开：

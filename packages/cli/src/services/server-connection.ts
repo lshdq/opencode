@@ -12,7 +12,7 @@ import { errorMessage } from "../util/error"
 export type Args = {
   readonly server?: string
   readonly standalone?: boolean
-  /** Only supplied by the TUI when --standalone was explicitly requested. */
+  /** TUI only: even an empty map enables remote control for its private server. */
   readonly remotePasswords?: ReadonlyMap<string, string>
   readonly mismatch?: "replace" | "ignore" | "error"
   /** Start the background service when none is running. When false, use a standalone server instead. */
@@ -53,7 +53,7 @@ export const resolve = Effect.fn("cli.server-connection.resolve")(function* (arg
     return { endpoint } satisfies Resolved
   }
   if (standalone || (yield* ServiceConfig.read()).disabled === true) {
-    const { remote, ...endpoint } = yield* start({ remotePasswords: standalone ? args.remotePasswords : undefined })
+    const { remote, ...endpoint } = yield* start({ remotePasswords: args.remotePasswords })
     return { endpoint, remote, standalone: true } satisfies Resolved
   }
 
