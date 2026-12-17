@@ -2,7 +2,7 @@ import { NodeFileSystem, NodeServices } from "@effect/platform-node"
 import { Global } from "@opencode/util/global"
 import { OPENCODE_VERSION } from "../src/version"
 import { expect, spyOn, test } from "bun:test"
-import { Console, Effect, FileSystem, Option, Scope } from "effect"
+import { Console, Effect, FileSystem, Option, Redacted, Scope } from "effect"
 import { Command } from "effect/cli"
 import fs from "node:fs/promises"
 import os from "node:os"
@@ -43,8 +43,8 @@ test("resolution groups Effect-native lifecycle operations only for the managed 
         pid: process.pid,
       }),
     )
-    const remotePasswords = new Map([["OPENCODE_REMOTE_PASSWORD_TEST", "test"]])
-    const resolved = await runPromise(ServerConnection.resolve({ remotePasswords }))
+    const remote = { password: Redacted.make("test") }
+    const resolved = await runPromise(ServerConnection.resolve({ remote }))
 
     expect(resolved.endpoint.url).toBe(server.url.toString())
     expect(resolved.remote).toBeUndefined()
@@ -59,12 +59,12 @@ test("resolution groups Effect-native lifecycle operations only for the managed 
     expect(existing.service).toBeDefined()
 
     await Bun.write(path.join(root, "config", ServiceConfig.filename()), JSON.stringify({ disabled: true }))
-    const explicit = await runPromise(ServerConnection.resolve({ server: server.url.toString(), remotePasswords }))
+    const explicit = await runPromise(ServerConnection.resolve({ server: server.url.toString(), remote }))
     expect(explicit.endpoint.url).toBe(server.url.toString())
     expect(explicit.remote).toBeUndefined()
     expect(explicit.service).toBeUndefined()
     await expect(
-      runPromise(ServerConnection.resolve({ server: server.url.toString(), standalone: true, remotePasswords })),
+      runPromise(ServerConnection.resolve({ server: server.url.toString(), standalone: true, remote })),
     ).rejects.toThrow("--server and --standalone cannot be combined")
   } finally {
     await server.stop(true)
@@ -72,7 +72,7 @@ test("resolution groups Effect-native lifecycle operations only for the managed 
   }
 })
 
-test("both standalone modes forward the TUI password map, but non-TUI callers leave remote control off", async () => {
+test("both standalone modes allow TUI control with or without a password, but not for non-TUI callers", async () => {
   const { Standalone } = await import("../src/services/standalone")
   await using root = await tmpdir()
   const global = Global.make({ config: root.path, state: path.join(root.path, "state") })
@@ -86,14 +86,14 @@ test("both standalone modes forward the TUI password map, but non-TUI callers le
       ),
     )
     await expect(result).rejects.toThrow("intercepted standalone start")
-    return start.mock.lastCall?.[0]?.remotePasswords
+    return start.mock.lastCall?.[0]?.remote
   }
 
-  const remotePasswords = new Map([["OPENCODE_REMOTE_PASSWORD_TEST", "test"]])
-  expect(await forwarded({ standalone: true, remotePasswords })).toEqual(remotePasswords)
+  const remote = { password: Redacted.make("test") }
+  expect(await forwarded({ standalone: true, remote })).toBe(remote)
   await Bun.write(path.join(root.path, ServiceConfig.filename()), JSON.stringify({ disabled: true }))
-  expect(await forwarded({ standalone: false, remotePasswords })).toEqual(remotePasswords)
-  expect(await forwarded({ remotePasswords: new Map() })).toEqual(new Map())
+  expect(await forwarded({ standalone: false, remote })).toBe(remote)
+  expect(await forwarded({ remote: { password: undefined } })).toEqual({ password: undefined })
   expect(await forwarded({})).toBeUndefined()
 })
 

@@ -18,6 +18,10 @@ import { EffectFlock } from "@opencode/util/effect-flock"
 import { Heap } from "./heap"
 import { CpuProfile } from "./cpu-profile"
 import { ShutdownDeadline } from "./shutdown-deadline"
+import { Env } from "./env"
+
+// Capture before any command, plugin or helper can inherit the remote credentials.
+const remote = Env.captureRemote()
 
 // Keep requests to the local service off any proxy. Bun reads lowercase `no_proxy` alone whenever it is set, so both
 // spellings get the same merged list.
@@ -144,7 +148,9 @@ Effect.gen(function* () {
     local: OPENCODE_LOCAL,
     args: loggedArgs,
   })
-  return yield* Runtime.run(Commands, Handlers, { version: OPENCODE_VERSION })
+  return yield* Runtime.run(Commands, Handlers, { version: OPENCODE_VERSION }).pipe(
+    Effect.provideService(Env.Remote, remote),
+  )
 }).pipe(
   Effect.catchCause((cause) =>
     Effect.logError("cli process failed", {

@@ -3,6 +3,7 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Deferred, Effect, Redacted, Schema, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { randomBytes } from "node:crypto"
+import { Env } from "../env"
 import { selfCommand } from "../util/process"
 import { remoteClient } from "./remote-control"
 
@@ -11,7 +12,7 @@ const decodeReady = Schema.decodeUnknownPromise(Schema.fromJsonString(Ready))
 
 type Options = {
   readonly command?: ReadonlyArray<string>
-  readonly remotePasswords?: ReadonlyMap<string, string>
+  readonly remote?: Env.Remote
 }
 
 const startupDirectory = process.cwd()
@@ -21,13 +22,13 @@ function command(password: string, options: Options) {
   if (!executable) throw new Error("Failed to resolve standalone server command")
   return ChildProcess.make(executable, [...args, "--stdio", "--port", "0"], {
     cwd: startupDirectory,
-    // Explicit entry wins over anything inherited, so a user-exported
-    // OPENCODE_PASSWORD cannot shadow the child's lease credential.
+    // Don't merge the caller's credentials back in, including case variants on Windows.
     env: {
-      ...Object.fromEntries(Array.from(options.remotePasswords ?? [], ([key, value]) => [key, Redacted.make(value)])),
-      OPENCODE_PASSWORD: password,
+      ...Env.session(),
+      OPENCODE_PASSWORD: Redacted.make(password),
+      OPENCODE_REMOTE_PASSWORD: options.remote?.password,
     },
-    extendEnv: true,
+    extendEnv: false,
     // The server treats EOF on this pipe as the end of its ownership lease.
     // The OS closes it even when the TUI is killed before Effect finalizers run.
     stdin: { stream: "pipe", endOnDone: false },
@@ -42,7 +43,7 @@ const makeEndpoint = Effect.fn("cli.standalone.endpoint")(
     const password = randomBytes(32).toString("base64url")
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
     const proc = yield* spawner.spawn(command(password, options))
-    const remote = options.remotePasswords
+    const remote = options.remote
       ? yield* remoteClient((line) => Stream.make(line).pipe(Stream.encodeText, Stream.run(proc.stdin)))
       : undefined
     const readyLine = yield* Deferred.make<string, Error>()

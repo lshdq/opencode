@@ -12,8 +12,8 @@ import { errorMessage } from "../util/error"
 export type Args = {
   readonly server?: string
   readonly standalone?: boolean
-  /** TUI only: even an empty map enables remote control for its private server. */
-  readonly remotePasswords?: ReadonlyMap<string, string>
+  /** Only the TUI requests control of its private server, even without a password. */
+  readonly remote?: Env.Remote
   readonly mismatch?: "replace" | "ignore" | "error"
   /** Start the background service when none is running. When false, use a standalone server instead. */
   readonly autostart?: boolean
@@ -53,7 +53,7 @@ export const resolve = Effect.fn("cli.server-connection.resolve")(function* (arg
     return { endpoint } satisfies Resolved
   }
   if (standalone || (yield* ServiceConfig.read()).disabled === true) {
-    const { remote, ...endpoint } = yield* start({ remotePasswords: args.remotePasswords })
+    const { remote, ...endpoint } = yield* start({ remote: args.remote })
     return { endpoint, remote, standalone: true } satisfies Resolved
   }
 

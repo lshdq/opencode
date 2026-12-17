@@ -18,7 +18,6 @@ import { RetainedImage } from "./services/retained-image"
 import { ServiceRegistration } from "./services/service-registration"
 import { RemoteTunnel } from "./services/remote-tunnel"
 import { serveRemote } from "./services/remote-control"
-import { capturePasswords } from "./services/ssh-remote-config"
 import { WebUi } from "./services/web-ui"
 import { databaseOptions } from "./database-path"
 
@@ -34,7 +33,10 @@ export type Options = {
 
 // The process effect lives until server shutdown; tracing it would parent every request to one process-lifetime trace.
 export const run = Effect.fnUntraced(function* (options: Options) {
-  return yield* processEffect(options).pipe(
+  // The exported server entry point can also be run without the CLI bootstrap.
+  const remote = (yield* Env.Remote) ?? Env.captureRemote()
+  return yield* processEffect(options, remote).pipe(
+    Effect.provideService(Env.Remote, undefined),
     Effect.provide(
       LayerNode.compile(LayerNode.group([Global.node, AppProcess.node]), {
         replacements: [
@@ -48,7 +50,7 @@ export const run = Effect.fnUntraced(function* (options: Options) {
   )
 })
 
-const processEffect = Effect.fnUntraced(function* (options: Options) {
+const processEffect = Effect.fnUntraced(function* (options: Options, credentials: Env.Remote) {
   const inherited = process.env.OPENCODE_PTY_HANDOFF
   delete process.env.OPENCODE_PTY_HANDOFF
   const handoff =
@@ -82,9 +84,6 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
       if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
       // Desktop can launch the service directly without injecting its saved environment.
       Object.assign(process.env, ServiceConfig.processEnv(config.env))
-      // Reserve the prefix before importing the server or starting plugins, even for
-      // a shared service launched from a shell that has standalone credentials set.
-      const passwords = capturePasswords()
       // Keep a package-manager or curl install replaceable while the service runs; Desktop updates its own copy.
       if (options.mode === "service" && process.platform === "win32" && RetainedImage.installed(global.home))
         yield* RetainedImage.retain(global.cache, "service")
@@ -245,7 +244,13 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
           stdin: process.stdin,
           stdout: process.stdout,
           create: (notify) =>
-            createRemote({ directory: global.config, port, passwords, lease: server.remoteLease, notify }),
+            createRemote({
+              directory: global.config,
+              port,
+              password: credentials.password,
+              lease: server.remoteLease,
+              notify,
+            }),
         })
       }
       return yield* options.mode === "service"

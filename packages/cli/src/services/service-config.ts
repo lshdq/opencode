@@ -6,6 +6,7 @@ import { OpenCode } from "@opencode/client/promise"
 import { Effect, FileSystem, Option, Result, Schedule, Schema } from "effect"
 import { randomBytes } from "crypto"
 import path from "path"
+import { Env } from "../env"
 import { selfCommand } from "../util/process"
 import { RemoteTunnel } from "./remote-tunnel"
 
@@ -156,8 +157,10 @@ const paths = Effect.gen(function* () {
 // look for it in the wrong place, so the service keeps the state directory it was launched with.
 export function processEnv(env: Info["env"]) {
   if (env === undefined) return undefined
-  const { XDG_STATE_HOME: _state, ...rest } = env
-  return rest
+  // A saved environment must not reintroduce the standalone credentials after startup.
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) => key !== "XDG_STATE_HOME" && !Env.isRemotePassword(key)),
+  )
 }
 
 export const registrationFile = Effect.fnUntraced(function* () {

@@ -1,4 +1,4 @@
-import { Cause, Effect, Fiber } from "effect"
+import { Cause, Effect, Fiber, type Redacted } from "effect"
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
@@ -8,7 +8,7 @@ import { profiles, select } from "./ssh-remote-config"
 type Options = {
   directory: string
   port: number
-  passwords: ReadonlyMap<string, string>
+  password: Redacted.Redacted | undefined
   lease: {
     readonly check: Effect.Effect<void, Error>
     enable(input: { id: string; passwordDigest: string }): Effect.Effect<void, Error>
@@ -28,7 +28,7 @@ export function createRemote(input: Options) {
       if (active) await Effect.runPromise(Fiber.interrupt(active))
       active = undefined
       if (name === undefined) return input.notify({ phase: "off" })
-      const selected = await select(input.directory, name, input.passwords).catch((error: Error) => {
+      const selected = await select(input.directory, name, input.password).catch((error: Error) => {
         input.notify({ phase: "error", message: error.message })
         throw error
       })
@@ -46,9 +46,7 @@ export function createRemote(input: Options) {
   }
 
   return {
-    async list(): Promise<readonly RemoteProfile[]> {
-      return (await profiles(input.directory)).map((entry) => entry.profile)
-    },
+    list: () => profiles(input.directory),
     start: (name: string) => change(name),
     stop: () => change(),
   }

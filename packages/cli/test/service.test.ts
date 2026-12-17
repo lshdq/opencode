@@ -252,9 +252,17 @@ test("service config manages environment variables", async () => {
   }
 })
 
-test("saved service environment cannot move the registration's state directory", async () => {
+test("saved service environment cannot move the registration or reintroduce remote credentials", async () => {
   expect(ServiceConfig.processEnv(undefined)).toBeUndefined()
-  expect(ServiceConfig.processEnv({ XDG_STATE_HOME: "/custom/state", XDG_DATA_HOME: "/custom/data", A: "1" })).toEqual({
+  expect(
+    ServiceConfig.processEnv({
+      XDG_STATE_HOME: "/custom/state",
+      XDG_DATA_HOME: "/custom/data",
+      OPENCODE_REMOTE_PASSWORD: "private",
+      opencode_remote_password_test: "retired",
+      A: "1",
+    }),
+  ).toEqual({
     XDG_DATA_HOME: "/custom/data",
     A: "1",
   })

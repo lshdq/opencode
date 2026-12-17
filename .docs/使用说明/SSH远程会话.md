@@ -22,24 +22,28 @@ Host my-server
 ```jsonc
 {
   "profiles": {
-    "工作1": { "ssh": "my-server", "port": 14096, "password": "{env:OPENCODE_REMOTE_PASSWORD_1}" },
-    "工作2": { "ssh": "my-server", "port": 14097, "password": "{env:OPENCODE_REMOTE_PASSWORD_2}" }
+    "工作1": { "ssh": "my-server", "port": 14096 },
+    "工作2": { "ssh": "my-server", "port": 14097 }
   }
 }
 ```
 
-每个配置使用独立的 C 端口和密码。密码为 OpenCode 登录密码，使用 OPENCODE_REMOTE_PASSWORD_ 前缀的环境变量引用，使用 Web 或 Desktop 登录时请用可打印 ASCII 密码，客户端的 Basic 编码不支持中文等字符；建议用密码管理器为每组生成不同的长随机密码。PowerShell 7 示例：
+每个配置只填写 SSH 别名 `ssh` 和 C 上的转发端口 `port`。同一实例的所有配置共用该实例启动时读取的 `OPENCODE_REMOTE_PASSWORD`。这是 OpenCode 登录密码，不是 SSH 密码。建议用密码管理器生成长随机密码；使用 Web 或 Desktop 登录时请用可打印 ASCII 字符，客户端的 Basic 编码不支持中文等字符。
+
+**从旧版迁移：** 从所有配置中移除 `password` 字段。保留该字段会收到迁移提示，即使值为空或是环境变量引用也不行。旧的带后缀变量（如 `OPENCODE_REMOTE_PASSWORD_1`）不再用于认证。JSONC 注释用 `//` 或 `/* … */`，不要用 `#`。
+
+在 A 的 PowerShell 7 中以掩码输入密码，然后在同一终端启动独立实例：
 
 ```powershell
-$env:OPENCODE_REMOTE_PASSWORD_1 = Read-Host '工作1密码' -MaskInput
-$env:OPENCODE_REMOTE_PASSWORD_2 = Read-Host '工作2密码' -MaskInput
+$env:OPENCODE_REMOTE_PASSWORD = Read-Host '本实例的 OpenCode 远程密码' -MaskInput
+opencode --standalone
 ```
 
-在同一终端启动 TUI：如果已全局关闭共享服务，直接运行 `opencode`；否则运行 `opencode --standalone`。启动 TUI 时，客户端只向它自己启动的独立服务传递远程密码。使用共享服务或通过 `--server` 连接已有服务时，不提供 `/remote` 命令。
+如果已全局关闭共享服务，也可直接运行 `opencode`。启动 TUI 时，客户端只向它自己启动的独立服务传递远程密码。使用共享服务或通过 `--server` 连接已有服务时，不提供 `/remote` 命令。
 
-在运行任务的 TUI 中输入 `/remote`，选择一组配置后才会建立 SSH 隧道。缺少 `remote.jsonc` 时会提示配置；未设置对应的密码环境变量时无法连接。环境变量在启动时提供，修改后要在新实例使用。
+在运行任务的 TUI 中输入 `/remote`，选择配置后才会建立 SSH 隧道。缺少 `remote.jsonc` 时会提示配置。未设置 `OPENCODE_REMOTE_PASSWORD`、值为空或全为空白时仍可查看配置列表，但不能连接。有效密码中的首尾空格会保留。
 
-另一个实例可选另一组。A 本地端口仍随机，任务和会话无需重启。只在连接成功后使用对应端口。
+A 的本地端口仍随机，任务和会话无需重启。若要同时运行多个实例，请为它们选择不同的 C 端口。每个实例使用自己启动时的密码；如需不同密码，可在各自的终端分别设置同名变量后启动。修改变量不影响已运行的实例。
 
 ## 3. 在 B 上连接
 从 A 的菜单复制 B 端命令，或手动运行以下命令并保持窗口打开：
@@ -48,17 +52,18 @@ $env:OPENCODE_REMOTE_PASSWORD_2 = Read-Host '工作2密码' -MaskInput
 ssh -N -T -o ExitOnForwardFailure=yes -L 127.0.0.1:14096:127.0.0.1:14096 my-server
 ```
 
-另开终端连接。输入与 A 的工作1配置相同的固定密码，在 /sessions 选择原会话（Ctrl+A 切换全部项目）。
+等 A 显示连接成功后，在 B 另开终端，用 `OPENCODE_PASSWORD` 输入 A 上目标实例启动时设置的远程密码。连接后在 `/sessions` 选择原会话（Ctrl+A 切换全部项目）。
 
 ```powershell
-$env:OPENCODE_PASSWORD = Read-Host '工作1密码' -MaskInput
+$env:OPENCODE_PASSWORD = Read-Host 'A 上目标实例的 OpenCode 远程密码' -MaskInput
 opencode --server http://127.0.0.1:14096
 ```
 
 也可在 Desktop 添加该服务器，或在 A 的构建包含 Web UI 时用浏览器打开 http://127.0.0.1:14096，选择密码登录。用户名如需填写是 opencode。此路径不使用配对链接。Windows 构建需要给 packages/cli/script/build-win.ps1 加 -WithWebUI；默认精简构建未内嵌网页。
 
 ## 4. 切换、关闭和排错
-- A 用 /remote 查看状态、切换或关闭。保持 A 电脑和 TUI 运行；退出实例会关闭反向转发。A 端临时断网后自动重连。若曾连接成功，重连碰到 C 尚未释放旧端口或转发确认超时，会额外退避重试至多 5 次；超过上限后需在 A 重新选择配置。B 的 SSH 命令若退出则需重新运行。
+- A 用 `/remote` 查看状态、切换或关闭。切换配置会先关闭原隧道，**不会更换该实例的密码**。例如从“工作1”切到“工作2”，连接成功后，B 按新命令重新建立转发并连接新地址（示例中将 `14096` 都改为 `14097`），仍用原密码登录。
+- 保持 A 电脑和 TUI 运行；退出实例会关闭反向转发。A 端临时断网后自动重连。若曾连接成功，重连碰到 C 尚未释放旧端口或转发确认超时，会额外退避重试至多 5 次；超过上限后需在 A 重新选择配置。B 的 SSH 命令若退出则需重新运行。
 - 中转端口占用：在 A 另选空闲配置。B 本地端口冲突时，仅替换 -L 的第一个端口和访问地址，例如 -L 127.0.0.1:24096:127.0.0.1:14096。
-- 认证失败：区分 SSH 主机/密钥错误与 OpenCode 固定密码错误；核对 B 连接的是同一配置的 C 端口。策略禁止远程连接时联系管理员。
+- 认证失败：区分 SSH 主机/密钥错误与 OpenCode 固定密码错误；核对 B 转发到目标实例当前使用的 C 端口，且输入的是该实例启动时的密码。策略禁止远程连接时联系管理员。
 - 每次启用后可在 C 用 ss -lnt 查看中转端口，应只监听回环地址。
