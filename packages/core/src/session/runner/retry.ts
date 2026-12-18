@@ -7,18 +7,23 @@ import { SessionError } from "@opencode/schema/session-error"
 import { Clock, Duration, Effect, Option, Pull, Schedule, Schema } from "effect"
 import { Bus } from "../../bus.js"
 import { Config } from "../../config.js"
+import { ModelRetry } from "../../model-retry.js"
 import type { PluginHooks } from "../../plugin/hooks.js"
 import { SessionEvent } from "../event.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
 
-const decodeFiveHourQuota = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({
-  error: Schema.Struct({ type: Schema.Literal("GoUsageLimitError") }),
-  metadata: Schema.Struct({
-    limitName: Schema.Literal("5 hour"),
-    resetsAt: Schema.optional(Schema.DateFromString),
-  }),
-})))
+const decodeFiveHourQuota = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      error: Schema.Struct({ type: Schema.Literal("GoUsageLimitError") }),
+      metadata: Schema.Struct({
+        limitName: Schema.Literal("5 hour"),
+        resetsAt: Schema.optional(Schema.DateFromString),
+      }),
+    }),
+  ),
+)
 
 function quotaReset(error: AIError) {
   if (error.reason._tag !== "QuotaExceeded") return
@@ -55,14 +60,9 @@ type MaxDelay = () => Effect.Effect<number>
 
 const retryAfter = (input: Input) => {
   switch (input.cause.reason._tag) {
-    case "RateLimit": {
-      const value = input.cause.reason.retryAfterMs ?? input.cause.reason.rateLimit?.retryAfterMs
-      return value !== undefined && Number.isFinite(value)
-        ? Math.min(Math.max(0, value), RETRY_DELAY_HARD_MAX)
-        : undefined
-    }
+    case "RateLimit":
     case "QuotaExceeded":
-    case "ProviderInternal": {
+    case "Provider": {
       const value = input.cause.reason.retryAfterMs
       return value !== undefined && Number.isFinite(value)
         ? Math.min(Math.max(0, value), RETRY_DELAY_HARD_MAX)
@@ -103,11 +103,10 @@ export const policy = (sessionID: SessionSchema.ID, getMaxDelay: MaxDelay = defa
     let permanentRetryPromotionUsed = false
     return (input: Input) =>
       Effect.gen(function* () {
+        if (ModelRetry.isCertificateFailure(input.cause.reason)) return { retry: false as const }
         const configuredMaxDelay = yield* getMaxDelay()
         const maxDelay =
-          Number.isFinite(configuredMaxDelay) && configuredMaxDelay >= 0
-            ? configuredMaxDelay
-            : DEFAULT_RETRY_DELAY_MAX
+          Number.isFinite(configuredMaxDelay) && configuredMaxDelay >= 0 ? configuredMaxDelay : DEFAULT_RETRY_DELAY_MAX
         const now = yield* Clock.currentTimeMillis
         if (input.retry && input.cause.reason._tag === "QuotaExceeded") {
           const reset = quotaReset(input.cause)
@@ -153,7 +152,7 @@ export const policy = (sessionID: SessionSchema.ID, getMaxDelay: MaxDelay = defa
         // policy state rather than hook state, so a hook that always requests
         // retry cannot turn a permanent failure into an infinite loop.
         const acceptedNonReadTransport =
-          input.cause.reason._tag === "Transport" &&
+          input.cause.reason._tag === "Network" &&
           input.cause.reason.delivery === "accepted" &&
           input.cause.reason.operation !== "read"
         const promoted =
@@ -161,8 +160,7 @@ export const policy = (sessionID: SessionSchema.ID, getMaxDelay: MaxDelay = defa
         if (!input.retry && !promoted) return { retry: false as const }
         if (promoted) permanentRetryPromotionUsed = true
         const requestedDelay = event.decision.retry ? event.decision.delay : delay
-        const normalized =
-          Number.isFinite(requestedDelay) && requestedDelay >= 0 ? Math.ceil(requestedDelay) : delay
+        const normalized = Number.isFinite(requestedDelay) && requestedDelay >= 0 ? Math.ceil(requestedDelay) : delay
         const minimum = providerDelay ?? (maxDelay > 0 ? RETRY_DELAY_MIN : 0)
         const maximum = providerDelay === undefined ? maxDelay : RETRY_DELAY_HARD_MAX
         return {

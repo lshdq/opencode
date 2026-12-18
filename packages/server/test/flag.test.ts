@@ -41,7 +41,7 @@ it.live("reports full_codemode on by default in dev builds", () =>
         mcp_apps: true,
         env_secrets: false,
         sidebar_multi_select: true,
-        go_notices: true,
+        no_project: true,
       },
     })
   }),
@@ -55,7 +55,7 @@ it.live("reports full_codemode off by default in releases", () =>
       mcp_apps: false,
       env_secrets: false,
       sidebar_multi_select: false,
-      go_notices: false,
+      no_project: false,
     })
   }),
 )
@@ -69,14 +69,14 @@ it.live("follows the project's opencode.json", () =>
       mcp_apps: false,
       env_secrets: false,
       sidebar_multi_select: false,
-      go_notices: false,
+      no_project: false,
     })
     expect(off.body.data).toEqual({
       full_codemode: false,
       mcp_apps: true,
       env_secrets: false,
       sidebar_multi_select: true,
-      go_notices: true,
+      no_project: true,
     })
   }),
 )
@@ -94,14 +94,14 @@ it.live("lets OPENCODE_FLAGS override config", () =>
       mcp_apps: false,
       env_secrets: false,
       sidebar_multi_select: false,
-      go_notices: false,
+      no_project: false,
     })
     expect(off.body.data).toEqual({
       full_codemode: false,
       mcp_apps: true,
       env_secrets: false,
       sidebar_multi_select: true,
-      go_notices: true,
+      no_project: true,
     })
   }),
 )
@@ -114,7 +114,7 @@ it.live("only reports allowlisted flags", () =>
       "mcp_apps",
       "env_secrets",
       "sidebar_multi_select",
-      "go_notices",
+      "no_project",
     ])
   }),
 )

@@ -1,7 +1,8 @@
+import { fileURLToPath } from "node:url"
 // Bundles the JS plugin compatibility layer and the client-side Solid runtime it serves.
 import path from "node:path"
 
-const root = new URL("../..", import.meta.url).pathname
+const root = fileURLToPath(new URL("../..", import.meta.url))
 const compat = path.join(root, "crates/plugin/src/pipe/compat")
 await Bun.write(path.join(compat, "opentui.gen.ts"), await opentui())
 await Bun.write(path.join(compat, "events.gen.ts"), await events())
@@ -71,7 +72,9 @@ async function opentui() {
     }
   }
   // The methods its declarations say return a promise, which a stand-in answers with a resolved one.
-  const declared = await Bun.file(path.join(path.dirname(Bun.resolveSync("@opentui/core", compat)), "renderer.d.ts")).text()
+  const declared = await Bun.file(
+    path.join(path.dirname(Bun.resolveSync("@opentui/core", compat)), "renderer.d.ts"),
+  ).text()
   const promised = [...declared.matchAll(/^\s+(\w+)\(.*\): Promise</gm)].map((match) => match[1]!)
   // Inert implementations of async methods must still return a promise.
   const root = path.dirname(Bun.resolveSync("@opentui/core", compat))

@@ -32,8 +32,9 @@ export async function loopbackRequest(
   const limit = options.maxResponseBytes ?? bodyLimit
   if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 120_000)
     throw new Error("Invalid loopback HTTP timeout")
-  if (!Number.isSafeInteger(limit) || limit <= 0 || limit > bodyLimit)
-    throw new Error("Invalid loopback HTTP response limit")
+  // Only the Rune Web smoke test needs to read the larger compiled Wasm bundle.
+  const max = url.pathname === "/app_bg.wasm" && method === "GET" ? 128 * 1024 * 1024 : bodyLimit
+  if (!Number.isSafeInteger(limit) || limit <= 0 || limit > max) throw new Error("Invalid loopback HTTP response limit")
   if (options.body !== undefined && Buffer.byteLength(options.body) > bodyLimit)
     throw new Error("Loopback HTTP request body exceeds limit")
   if (options.signal?.aborted) throw options.signal.reason ?? new Error("Loopback HTTP aborted")

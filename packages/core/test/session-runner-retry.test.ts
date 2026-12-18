@@ -1,13 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import {
-  AIError,
-  AuthenticationError,
-  HttpContext,
-  ProviderInternalError,
-  QuotaExceededError,
-  RateLimitError,
-  TransportError,
-} from "@opencode/ai/effect"
+import { AIError, HttpContext } from "@opencode/ai/effect"
 import { ModelRetry } from "@opencode/core/model-retry"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
@@ -21,11 +13,11 @@ import { TestClock } from "effect/testing"
 import { it } from "./lib/effect"
 
 const timeout = new AIError({
-  reason: new TransportError({ message: "Timed out", transport: "http", operation: "request", code: "Timeout" }),
+  reason: new AIError.Timeout({ message: "Timed out", operation: "request" }),
 })
-const internal = new AIError({ reason: new ProviderInternalError({ message: "internal" }) })
+const internal = new AIError({ reason: new AIError.Provider({ problem: "internal", message: "internal" }) })
 const dnsFailure = new AIError({
-  reason: new TransportError({
+  reason: new AIError.Network({
     message: "getaddrinfo ENOTFOUND opencode.ai",
     transport: "http",
     operation: "request",
@@ -34,11 +26,19 @@ const dnsFailure = new AIError({
   }),
 })
 const refused = new AIError({
-  reason: new TransportError({
+  reason: new AIError.Network({
     message: "Unable to connect",
     transport: "http",
     operation: "request",
     code: "ECONNREFUSED",
+  }),
+})
+const certificate = new AIError({
+  reason: new AIError.Network({
+    message: "DEPTH_ZERO_SELF_SIGNED_CERT: self signed certificate",
+    transport: "http",
+    operation: "request",
+    code: "DEPTH_ZERO_SELF_SIGNED_CERT",
   }),
 })
 
@@ -75,7 +75,7 @@ describe("SessionRunnerRetry.policy", () => {
 
   it.effect("keeps retrying ordinary quota failures without an attempt limit despite a hook veto", () =>
     Effect.gen(function* () {
-      const quota = new AIError({ reason: new QuotaExceededError({ message: "quota" }) })
+      const quota = new AIError({ reason: new AIError.QuotaExceeded({ message: "quota" }) })
       expect(SessionRunnerRetry.isRetryable(quota)).toBe(true)
       expect(yield* decisions(quota, 12)).toEqual(Array(12).fill(true))
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_retry"))
@@ -108,7 +108,7 @@ describe("SessionRunnerRetry.policy", () => {
         Effect.succeed(1_000),
       )
       const cause = new AIError({
-        reason: new QuotaExceededError({
+        reason: new AIError.QuotaExceeded({
           message: "Go usage limit exceeded",
           retryAfterMs: 120_000,
           body: JSON.stringify({
@@ -143,7 +143,7 @@ describe("SessionRunnerRetry.policy", () => {
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_retry_after"))
       const cause = new AIError({
-        reason: new QuotaExceededError({
+        reason: new AIError.QuotaExceeded({
           message: "Go usage limit exceeded",
           retryAfterMs: 3_600_000,
           body: JSON.stringify({ error: { type: "GoUsageLimitError" }, metadata: { limitName: "5 hour" } }),
@@ -178,7 +178,7 @@ describe("SessionRunnerRetry.policy", () => {
             { limitName: "5 hour", resetsAt: new Date(now + 21_600_000).toISOString() },
           ].map((metadata) => JSON.stringify({ error: { type: "GoUsageLimitError" }, metadata })),
         ]) {
-          const cause = new AIError({ reason: new QuotaExceededError({ message: "limit", body }) })
+          const cause = new AIError({ reason: new AIError.QuotaExceeded({ message: "limit", body }) })
           const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_invalid"), () =>
             Effect.succeed(1_000),
           )
@@ -192,7 +192,7 @@ describe("SessionRunnerRetry.policy", () => {
       const cap = yield* Ref.make(1_000)
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_quota_caps"), () => Ref.get(cap))
       const quota = (retryAfterMs?: number) =>
-        new AIError({ reason: new QuotaExceededError({ message: "quota", retryAfterMs }) })
+        new AIError({ reason: new AIError.QuotaExceeded({ message: "quota", retryAfterMs }) })
       expect(yield* policy(input(quota()))).toMatchObject({ retry: true, delay: 1_000 })
       yield* Ref.set(cap, 0)
       expect(yield* policy(input(quota()))).toMatchObject({ retry: true, delay: 0 })
@@ -216,7 +216,7 @@ describe("SessionRunnerRetry.policy", () => {
         [18_000_001, 300_000],
       ]) {
         const cause = new AIError({
-          reason: new QuotaExceededError({
+          reason: new AIError.QuotaExceeded({
             message: "Go usage limit exceeded",
             retryAfterMs,
             body: JSON.stringify({ error: { type: "GoUsageLimitError" }, metadata: { limitName: "5 hour" } }),
@@ -246,7 +246,7 @@ describe("SessionRunnerRetry.policy", () => {
         }),
       ]) {
         const cause = new AIError({
-          reason: new QuotaExceededError({
+          reason: new AIError.QuotaExceeded({
             message: "do not retry quota",
             body,
             http: new HttpContext({ url: "https://example.test", status: 429, headers: { "x-should-retry": "false" } }),
@@ -272,7 +272,9 @@ describe("SessionRunnerRetry.policy", () => {
   it.effect("caps exponential and retry-after delays at five minutes", () =>
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry_delay"))
-      const cause = new AIError({ reason: new ProviderInternalError({ message: "internal", retryAfterMs: 360_000 }) })
+      const cause = new AIError({
+        reason: new AIError.Provider({ problem: "internal", message: "internal", retryAfterMs: 360_000 }),
+      })
       const delays: number[] = []
       for (let i = 0; i < 12; i++) {
         const result = yield* policy(input(cause))
@@ -307,7 +309,7 @@ describe("SessionRunnerRetry.policy", () => {
       expect(local.delay).toBeLessThanOrEqual(1_000)
 
       const provider = new AIError({
-        reason: new ProviderInternalError({ message: "internal", retryAfterMs: 10_000 }),
+        reason: new AIError.Provider({ problem: "internal", message: "internal", retryAfterMs: 10_000 }),
       })
       const providerResult = yield* policy(input(provider))
       if (!providerResult.retry) throw new Error("expected retry")
@@ -356,7 +358,7 @@ describe("SessionRunnerRetry.policy", () => {
     Effect.gen(function* () {
       const proposed: number[] = []
       const cause = new AIError({
-        reason: new ProviderInternalError({ message: "internal", retryAfterMs: 1_000 }),
+        reason: new AIError.Provider({ problem: "internal", message: "internal", retryAfterMs: 1_000 }),
       })
       const hook = (event: PluginHooks.Domains["session"]["retry"]) => {
         proposed.push(event.decision.retry ? event.decision.delay : 0)
@@ -396,7 +398,7 @@ describe("SessionRunnerRetry.policy", () => {
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry_floor"))
       const cause = new AIError({
-        reason: new RateLimitError({ message: "rate limited", rateLimit: { retryAfterMs: 5_000 } }),
+        reason: new AIError.RateLimit({ message: "rate limited", retryAfterMs: 5_000 }),
       })
       const result = yield* policy({
         ...input(cause),
@@ -415,7 +417,7 @@ describe("SessionRunnerRetry.policy", () => {
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_permanent"))
       const failure = new AIError({
-        reason: new AuthenticationError({
+        reason: new AIError.Authentication({
           message: "Unauthorized",
           http: { url: "https://example.test", status: 401, headers: {} },
         }),
@@ -439,7 +441,7 @@ describe("SessionRunnerRetry.policy", () => {
     Effect.gen(function* () {
       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_accepted_write"))
       const accepted = new AIError({
-        reason: new TransportError({
+        reason: new AIError.Network({
           message: "accepted write failed",
           transport: "websocket",
           operation: "write",
@@ -453,7 +455,7 @@ describe("SessionRunnerRetry.policy", () => {
 
       expect(yield* policy({ ...input(accepted), hook })).toEqual({ retry: false })
 
-      const permanent = new AIError({ reason: new AuthenticationError({ message: "Unauthorized" }) })
+      const permanent = new AIError({ reason: new AIError.Authentication({ message: "Unauthorized" }) })
       expect(yield* policy({ ...input(permanent), hook })).toMatchObject({ retry: true })
     }),
   )
@@ -480,6 +482,24 @@ describe("SessionRunnerRetry.policy", () => {
       expect(yield* decisions(refused, 12)).toEqual(Array(12).fill(true))
     }),
   )
+
+  it.effect("doesn't retry a certificate failure even when the transport marks it retryable", () =>
+    Effect.gen(function* () {
+      expect(certificate.isRetryable).toBe(true)
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      expect((yield* policy({ ...input(certificate), retry: true })).retry).toBe(false)
+    }),
+  )
+
+  it.effect("keeps retrying transient errors after an unreachable host", () =>
+    Effect.gen(function* () {
+      const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))
+      for (let i = 0; i < 20; i++) expect((yield* policy(input(dnsFailure))).retry).toBe(true)
+      const results: boolean[] = []
+      for (let i = 0; i < 11; i++) results.push((yield* policy(input(internal))).retry)
+      expect(results).toEqual(Array(11).fill(true))
+    }),
+  )
 })
 
 describe("ModelRetry.retryOneShot", () => {
@@ -487,7 +507,7 @@ describe("ModelRetry.retryOneShot", () => {
     Effect.gen(function* () {
       let calls = 0
       const cutOff = new AIError({
-        reason: new TransportError({
+        reason: new AIError.Network({
           message: "Network is down",
           transport: "http",
           operation: "read",
@@ -503,7 +523,7 @@ describe("ModelRetry.retryOneShot", () => {
     Effect.gen(function* () {
       let calls = 0
       const cutOff = new AIError({
-        reason: new TransportError({
+        reason: new AIError.Network({
           message: "Connection lost while reading the response: ECONNRESET",
           transport: "http",
           operation: "read",
@@ -524,5 +544,9 @@ describe("toSessionError", () => {
       message: "Can't reach opencode.ai. Check the network connection. (getaddrinfo ENOTFOUND opencode.ai)",
     })
     expect(toSessionError(refused)).toEqual({ type: "provider.transport", message: "Unable to connect" })
+  })
+
+  test("explains the stale trust store on a certificate failure", () => {
+    expect(toSessionError(certificate).message).toContain("opencode service restart")
   })
 })

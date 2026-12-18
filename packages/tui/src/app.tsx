@@ -1,6 +1,7 @@
 import { existsSync } from "fs"
 import path from "path"
-import { render, useRenderer, useTerminalDimensions } from "@opentui/solid"
+import { render, useRenderer } from "@opentui/solid"
+import { useTerminalDimensions } from "./util/terminal-dimensions"
 import "./component/spinner-renderable"
 import { Effect, Latch } from "effect"
 import { Service, type Endpoint } from "@opencode/client/effect/service"
@@ -193,6 +194,7 @@ export type TuiInput = {
   app: TuiApp
   server: {
     endpoint: Endpoint
+    storageKey?: string
     local?: boolean
     remote?: RemoteControl
     service?: {
@@ -357,7 +359,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                           worktree: global.data + "/worktree",
                         }}
                       >
-                        <StorageProvider>
+                        <StorageProvider serverKey={input.server.storageKey}>
                           <TuiLifecycleProvider
                             value={{
                               add(finalizer) {
@@ -401,18 +403,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                     >
                                       <Keymap.Provider>
                                         <ToastProvider>
-                                          <RouteProvider
-                                            initialRoute={
-                                              input.args.continue
-                                                ? {
-                                                    type: "session",
-                                                    sessionID: "dummy",
-                                                  }
-                                                  : input.args.sessionID
-                                                    ? { type: "session", sessionID: input.args.sessionID }
-                                                    : undefined
-                                            }
-                                          >
+                                          <RouteProvider>
                                             <ClientProvider
                                               api={api}
                                               url={input.server.endpoint.url}
@@ -424,7 +415,8 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                 <DataProvider
                                                   directory={directory}
                                                   initialLocation={() =>
-                                                    api.file.list({ location: { directory } })
+                                                    api.file
+                                                      .list({ location: { directory } })
                                                       .then((response) => response.location)
                                                       .catch(() => api.location.get())
                                                   }
@@ -657,11 +649,36 @@ function App(props: { remote?: RemoteControl }) {
 
     renderer.clearSelection()
   }
+  const args = useArgs()
+  // Explicit --session (existing or new) takes precedence over --continue.
+  const shouldContinue = Boolean(args.continue && !args.sessionID && !args.newSessionID)
+  const startupText = args.sessionID || shouldContinue ? args.takePrompt() : undefined
+  const startupPrompt = startupText ? { text: startupText, files: [], agents: [], pasted: [] } : undefined
+  // Only --fork with --session, or --continue without an explicit --session, waits on the server before mounting.
+  const [resolving, setResolving] = createSignal(Boolean(args.sessionID ? args.fork : shouldContinue))
+  const finishStartup = (sessionID?: string) => {
+    batch(() => {
+      route.navigate(
+        sessionID
+          ? { type: "session", sessionID, prompt: startupPrompt }
+          : startupPrompt
+            ? { type: "home", prompt: startupPrompt }
+            : { type: "home" },
+      )
+      setResolving(false)
+    })
+  }
+  const failStartup = (error: unknown) => {
+    if (disposed) return
+    toast.error(error)
+    finishStartup()
+  }
   const terminalTitleEnabled = () => config.data.terminal?.title ?? true
   const pasteSummaryEnabled = () => config.data.prompt?.paste !== "full"
   const tabsVertical = () =>
     config.data.tabs.layout === "vertical" && sessionTabsFitVertically(dimensions().width, tabsResize.size())
-  const tabsAvailable = () => sessionTabs.enabled() && sessionTabs.tabs().length > 0 && route.data.type !== "plugin"
+  const tabsAvailable = () =>
+    !resolving() && sessionTabs.enabled() && sessionTabs.tabs().length > 0 && route.data.type !== "plugin"
   const fullscreenPanel = () =>
     route.data.type === "session" &&
     panels.current()?.sessionID === route.data.sessionID &&
@@ -709,21 +726,19 @@ function App(props: { remote?: RemoteControl }) {
     }
   })
 
-  const args = useArgs()
-  const startupText = args.sessionID || args.continue ? args.takePrompt() : undefined
-  const startupPrompt = startupText ? { text: startupText, files: [], agents: [], pasted: [] } : undefined
   onMount(() => {
     batch(() => {
       if (args.agent) local.agent.set(args.agent)
       if (args.model) {
         const { providerID, modelID } = Model.parse(args.model)
-        if (!providerID || !modelID)
-          return toast.show({
+        if (!providerID || !modelID) {
+          toast.show({
             variant: "warning",
             message: `Invalid model format: ${args.model}`,
             duration: 3000,
           })
-        local.model.set({ providerID, modelID }, { recent: true })
+        }
+        if (providerID && modelID) local.model.set({ providerID, modelID }, { recent: true })
       }
       if (args.sessionID && !args.fork) {
         route.navigate({
@@ -737,7 +752,7 @@ function App(props: { remote?: RemoteControl }) {
 
   let continued = false
   createEffect(() => {
-    if (continued || !args.continue) return
+    if (continued || !shouldContinue) return
     const location = data.location.default()
     if (!data.location.info(location)) return
     continued = true
@@ -750,18 +765,25 @@ function App(props: { remote?: RemoteControl }) {
         directory: location.directory,
       })
       .then((response) => {
+        if (disposed) return
         const match = response.data[0]?.id
-        if (!match) return
+        if (!match) {
+          finishStartup()
+          return
+        }
         if (!args.fork) {
-          route.navigate({ type: "session", sessionID: match, prompt: startupPrompt })
+          finishStartup(match)
           return
         }
         void client.api.session
           .fork({ sessionID: match })
-          .then((result) => route.navigate({ type: "session", sessionID: result.id, prompt: startupPrompt }))
-          .catch(toast.error)
+          .then((result) => {
+            if (disposed) return
+            finishStartup(result.id)
+          })
+          .catch(failStartup)
       })
-      .catch(toast.error)
+      .catch(failStartup)
   })
 
   // Handle --session with --fork once.
@@ -771,8 +793,11 @@ function App(props: { remote?: RemoteControl }) {
     forked = true
     void client.api.session
       .fork({ sessionID: args.sessionID })
-      .then((result) => route.navigate({ type: "session", sessionID: result.id, prompt: startupPrompt }))
-      .catch(toast.error)
+      .then((result) => {
+        if (disposed) return
+        finishStartup(result.id)
+      })
+      .catch(failStartup)
   })
 
   // Opens the release highlights once after an update, but only into an idle home screen during startup.
@@ -1509,7 +1534,7 @@ function App(props: { remote?: RemoteControl }) {
           <SessionTabs orientation="vertical" width={tabsResize.size()} />
         </Show>
         <box flexGrow={1} minWidth={0} flexDirection="column">
-          <>
+          <Show when={plugins.ready() && !resolving()}>
             <box flexGrow={1} minHeight={0} flexDirection="column">
               <Show when={tabsVisible() && !tabsVertical()}>
                 <SessionTabs />
@@ -1540,7 +1565,7 @@ function App(props: { remote?: RemoteControl }) {
               </Switch>
             </box>
             <Slot path="app" />
-          </>
+          </Show>
         </box>
         <Show when={verticalTabsVisible()}>
           <PaneResizeHandle resize={tabsResize} left={tabsResize.size() - 1} />
@@ -1550,7 +1575,10 @@ function App(props: { remote?: RemoteControl }) {
         <DevToolsBar />
       </Show>
       <Show when={!startup.skipInitialLoading}>
-        <StartupLoading ready={plugins.ready} />
+        <StartupLoading
+          ready={() => plugins.ready() && !resolving()}
+          label={() => (plugins.ready() ? "Loading session…" : "Loading plugins…")}
+        />
       </Show>
       <Show when={showReconnecting()}>
         <Reconnecting managed={client.restart !== undefined} />

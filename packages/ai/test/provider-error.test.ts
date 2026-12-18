@@ -1,21 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import {
-  AIError,
-  AuthenticationError,
-  ContentPolicyError,
-  HttpContext,
-  InvalidProviderOutputError,
-  InvalidRequestError,
-  ProviderInternalError,
-  QuotaExceededError,
-  RateLimitError,
-  TimeoutError,
-  isContextOverflow,
-  isRetryable,
-  TransportError,
-  UnknownProviderError,
-  UnsupportedOperationError,
-} from "../src/schema/index.js"
+import { AIError, HttpContext, isContextOverflow, isRetryable, ProviderID, withContext } from "../src/schema/index.js"
 import { classifyProviderFailure, isContextOverflowMessage, providerErrorMessage } from "../src/provider-error.js"
 
 describe("provider error classification", () => {
@@ -55,7 +39,7 @@ describe("provider error classification", () => {
 
     expect(
       classifyProviderFailure({ message: go.error.message, status: 400, rawBody: JSON.stringify(go) }),
-    ).toMatchObject({ _tag: "InvalidRequest", classification: "context-overflow" })
+    ).toMatchObject({ _tag: "ContextOverflow" })
   })
 
   test("classifies Anthropic request_too_large as payload-too-large", () => {
@@ -64,7 +48,7 @@ describe("provider error classification", () => {
         message: '{"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
         status: 400,
       }),
-    ).toMatchObject({ _tag: "InvalidRequest", classification: "payload-too-large" })
+    ).toMatchObject({ _tag: "PayloadTooLarge" })
     expect(isContextOverflowMessage("413 status code (no body)")).toBe(true)
   })
 
@@ -74,12 +58,10 @@ describe("provider error classification", () => {
       classifyProviderFailure({ message: "upstream request entity too large", status: 502 }),
     ]
 
-    expect(failures).toEqual(
-      [
-        expect.objectContaining({ _tag: "InvalidRequest", classification: "payload-too-large" }),
-        expect.objectContaining({ _tag: "ProviderInternal" }),
-      ],
-    )
+    expect(failures).toEqual([
+      expect.objectContaining({ _tag: "PayloadTooLarge" }),
+      expect.objectContaining({ _tag: "Provider" }),
+    ])
   })
 
   test("keeps authentication ahead of overflow in the message and raw body", () => {
@@ -104,9 +86,9 @@ describe("provider error classification", () => {
         rawBody: '{"error":{"message":"Prompt too long; do not retry"}}',
       }),
     ).toMatchObject({ _tag: "InvalidRequest" })
-    expect(
-      classifyProviderFailure({ status: 400, message: "Prompt too long" }),
-    ).toMatchObject({ _tag: "InvalidRequest", classification: "context-overflow" })
+    expect(classifyProviderFailure({ status: 400, message: "Prompt too long" })).toMatchObject({
+      _tag: "ContextOverflow",
+    })
   })
 
   test("classifies HTTP 400 request byte limits and oversized 413 TPM requests as payload-too-large", () => {
@@ -140,9 +122,7 @@ describe("provider error classification", () => {
       }),
       classifyProviderFailure({ message: "Request exceeds the maximum size", status: 400 }),
     ]
-    expect(byteFailures).toEqual(
-      byteFailures.map(() => expect.objectContaining({ _tag: "InvalidRequest", classification: "payload-too-large" })),
-    )
+    expect(byteFailures).toEqual(byteFailures.map(() => expect.objectContaining({ _tag: "PayloadTooLarge" })))
 
     // Single-request Groq 413 TPM ("Requested > Limit") cannot succeed by waiting; keep as payload-too-large so compaction recovers.
     expect(
@@ -151,7 +131,7 @@ describe("provider error classification", () => {
           "Request too large for model `qwen/qwen3.8-27b` on input tokens per minute (ITPM): Limit 7000, Requested 7362, please reduce your message size and try again.",
         status: 413,
       }),
-    ).toMatchObject({ _tag: "InvalidRequest", classification: "payload-too-large" })
+    ).toMatchObject({ _tag: "PayloadTooLarge" })
   })
 
   test("classifies Copilot's 408 user_request_timeout as payload-too-large but keeps plain 408s retryable", () => {
@@ -165,11 +145,9 @@ describe("provider error classification", () => {
         status: 408,
       }),
     ]
-    expect(failures).toEqual(
-      failures.map(() => expect.objectContaining({ _tag: "InvalidRequest", classification: "payload-too-large" })),
-    )
-    expect(classifyProviderFailure({ message: "Request Timeout", status: 408 })).toBeInstanceOf(ProviderInternalError)
-    expect(classifyProviderFailure({ message, status: 408 })).toBeInstanceOf(ProviderInternalError)
+    expect(failures).toEqual(failures.map(() => expect.objectContaining({ _tag: "PayloadTooLarge" })))
+    expect(classifyProviderFailure({ message: "Request Timeout", status: 408 })).toBeInstanceOf(AIError.Provider)
+    expect(classifyProviderFailure({ message, status: 408 })).toBeInstanceOf(AIError.Provider)
   })
 
   test("classifies media count limit rejections without matching single-file or generation limits", () => {
@@ -192,8 +170,7 @@ describe("provider error classification", () => {
     ]
     for (const message of mediaFailures) {
       expect(classifyProviderFailure({ message, status: 400 })).toMatchObject({
-        _tag: "InvalidRequest",
-        classification: "media-limit",
+        _tag: "MediaLimit",
       })
     }
 
@@ -212,7 +189,7 @@ describe("provider error classification", () => {
     ]
     for (const message of nonMediaCount) {
       const reason = classifyProviderFailure({ message, status: 400 })
-      expect(reason._tag === "InvalidRequest" ? reason.classification : undefined).not.toBe("media-limit")
+      expect(reason._tag).not.toBe("MediaLimit")
     }
   })
 
@@ -252,7 +229,7 @@ describe("provider error classification", () => {
       ['{"code":"resource_exhausted"}', '{"code":"service_unavailable"}', '{"code":"slow_down"}'].map(
         (message) => classifyProviderFailure({ message })._tag,
       ),
-    ).toEqual(["ProviderInternal", "ProviderInternal", "ProviderInternal"])
+    ).toEqual(["Provider", "Provider", "Provider"])
   })
 
   test("keeps bare server codes deterministic on 400 unless the message explicitly requests retry", () => {
@@ -265,13 +242,9 @@ describe("provider error classification", () => {
       "internal_error",
     ]) {
       expect(classifyProviderFailure({ message, status: 400 })._tag).toBe("InvalidRequest")
-      expect(classifyProviderFailure({ message: `${message}: please try again`, status: 400 })._tag).toBe(
-        "ProviderInternal",
-      )
+      expect(classifyProviderFailure({ message: `${message}: please try again`, status: 400 })._tag).toBe("Provider")
       for (const status of [408, 429, 500]) {
-        expect(classifyProviderFailure({ message, status })._tag).toBe(
-          status === 429 ? "RateLimit" : "ProviderInternal",
-        )
+        expect(classifyProviderFailure({ message, status })._tag).toBe(status === 429 ? "RateLimit" : "Provider")
       }
     }
   })
@@ -292,17 +265,18 @@ describe("provider error classification", () => {
       "InvalidRequest",
       "InvalidRequest",
     ])
-    expect(
-      permanent.every((failure) => !isRetryable(new AIError({ reason: classifyProviderFailure(failure) }))),
-    ).toBe(true)
+    expect(permanent.every((failure) => !isRetryable(new AIError({ reason: classifyProviderFailure(failure) })))).toBe(
+      true,
+    )
 
     expect(
-      ["Invalid token. Please retry.", "Model not found. Try again.", "Invalid request; retry the request."]
-        .map((message) => classifyProviderFailure({ message })._tag),
-    ).toEqual(["ProviderInternal", "ProviderInternal", "ProviderInternal"])
-    expect(classifyProviderFailure({ message: "The overloaded service is not retrying internally.", status: 400 })._tag).toBe(
-      "ProviderInternal",
-    )
+      ["Invalid token. Please retry.", "Model not found. Try again.", "Invalid request; retry the request."].map(
+        (message) => classifyProviderFailure({ message })._tag,
+      ),
+    ).toEqual(["Provider", "Provider", "Provider"])
+    expect(
+      classifyProviderFailure({ message: "The overloaded service is not retrying internally.", status: 400 })._tag,
+    ).toBe("Provider")
   })
 
   test("prioritizes explicit no-retry instructions from message and raw body", () => {
@@ -324,12 +298,12 @@ describe("provider error classification", () => {
     expect(failures.map((failure) => classifyProviderFailure(failure)._tag)).toEqual(
       Array(failures.length).fill("InvalidRequest"),
     )
-    expect(
-      failures.every((failure) => !isRetryable(new AIError({ reason: classifyProviderFailure(failure) }))),
-    ).toBe(true)
+    expect(failures.every((failure) => !isRetryable(new AIError({ reason: classifyProviderFailure(failure) })))).toBe(
+      true,
+    )
     // "not retrying" is ordinary provider prose, not a direct prohibition.
     expect(classifyProviderFailure({ message: "The overloaded service is not retrying internally." })._tag).toBe(
-      "ProviderInternal",
+      "Provider",
     )
   })
 
@@ -350,9 +324,7 @@ describe("provider error classification", () => {
       "InvalidRequest",
     ])
     expect(
-      statuses.map((status) =>
-        classify(status, "Temporary failure", '{"error":{"message":"Please do not retry"}}'),
-      ),
+      statuses.map((status) => classify(status, "Temporary failure", '{"error":{"message":"Please do not retry"}}')),
     ).toEqual([
       "InvalidRequest",
       "InvalidRequest",
@@ -366,15 +338,15 @@ describe("provider error classification", () => {
     ])
 
     expect(classifyProviderFailure({ status: 401, message: "Content policy violation; do not retry" })._tag).toBe(
-      "ContentPolicy",
+      "ContentFilter",
     )
-    expect(
-      classifyProviderFailure({ status: 400, message: "Context length exceeded; do not retry" })._tag,
-    ).toBe("InvalidRequest")
-    expect(
-      classifyProviderFailure({ status: 429, message: "Rate limit exceeded; please retry later" })._tag,
-    ).toBe("RateLimit")
-    expect(classifyProviderFailure({ status: 503, message: "Service unavailable" })._tag).toBe("ProviderInternal")
+    expect(classifyProviderFailure({ status: 400, message: "Context length exceeded; do not retry" })._tag).toBe(
+      "InvalidRequest",
+    )
+    expect(classifyProviderFailure({ status: 429, message: "Rate limit exceeded; please retry later" })._tag).toBe(
+      "RateLimit",
+    )
+    expect(classifyProviderFailure({ status: 503, message: "Service unavailable" })._tag).toBe("Provider")
   })
 
   test("classifies retryable server messages as provider internal", () => {
@@ -399,10 +371,10 @@ describe("provider error classification", () => {
         "Upstream connection failed",
         "Exceeded request buffer limit while retrying upstream",
       ].map((message) => classifyProviderFailure({ message })._tag),
-    ).toEqual(Array(15).fill("ProviderInternal"))
+    ).toEqual(Array(15).fill("Provider"))
     expect(
       classifyProviderFailure({ message: "Provider request failed", rawBody: "Please try again later." })._tag,
-    ).toBe("ProviderInternal")
+    ).toBe("Provider")
   })
 
   test("prioritizes specific failures over retryable server text", () => {
@@ -414,7 +386,7 @@ describe("provider error classification", () => {
         classifyProviderFailure({ message: "Upstream request failed: validation failed", status: 400 }),
         classifyProviderFailure({ message: "Try again", status: 200 }),
       ].map((failure) => failure._tag),
-    ).toEqual(["Authentication", "QuotaExceeded", "RateLimit", "InvalidRequest", "ProviderInternal"])
+    ).toEqual(["Authentication", "QuotaExceeded", "RateLimit", "InvalidRequest", "Provider"])
   })
 
   test("classifies Azure content filter rejections by their structured codes", () => {
@@ -431,9 +403,9 @@ describe("provider error classification", () => {
     }
     const innerOnly = { error: { message, code: null, innererror: { code: "ResponsibleAIPolicyViolation" } } }
 
-    expect(classifyProviderFailure({ message, status: 400, rawBody: JSON.stringify(azure) })._tag).toBe("ContentPolicy")
+    expect(classifyProviderFailure({ message, status: 400, rawBody: JSON.stringify(azure) })._tag).toBe("ContentFilter")
     expect(classifyProviderFailure({ message, status: 400, rawBody: JSON.stringify(innerOnly) })._tag).toBe(
-      "ContentPolicy",
+      "ContentFilter",
     )
   })
 
@@ -457,7 +429,7 @@ describe("provider error classification", () => {
         (body) =>
           classifyProviderFailure({ message: body.error.message, status: 400, rawBody: JSON.stringify(body) })._tag,
       ),
-    ).toEqual(["ContentPolicy", "ContentPolicy"])
+    ).toEqual(["ContentFilter", "ContentFilter"])
   })
 
   test("classifies OpenRouter typed policy errors across its API skins", () => {
@@ -491,7 +463,7 @@ describe("provider error classification", () => {
         classifyProviderFailure({ message: responses.response.error.message, rawBody: JSON.stringify(responses) }),
         classifyProviderFailure({ message: messages.error.message, rawBody: JSON.stringify(messages) }),
       ].map((failure) => failure._tag),
-    ).toEqual(["ContentPolicy", "ContentPolicy", "ContentPolicy"])
+    ).toEqual(["ContentFilter", "ContentFilter", "ContentFilter"])
   })
 
   test("classifies OpenAI cyber policy refusals before and during a stream", () => {
@@ -505,19 +477,38 @@ describe("provider error classification", () => {
         classifyProviderFailure({ message, status: 400, rawBody: JSON.stringify(http) }),
         classifyProviderFailure({ message: `cyber_policy: ${message}`, rawBody: JSON.stringify(frame) }),
       ].map((failure) => failure._tag),
-    ).toEqual(["ContentPolicy", "ContentPolicy"])
+    ).toEqual(["ContentFilter", "ContentFilter"])
   })
 
-  test("classifies Alibaba Model Studio data inspection failures", () => {
+  test("classifies Alibaba Model Studio data inspection failures and xAI Imagine and MiniMax video moderation", () => {
     const alibaba = {
       request_id: "1537ecc9-6873-93f7-9865-6fe4eb1d7851",
       code: "DataInspectionFailed",
       message: "Green net check failed for text (input): Input data may contain inappropriate content.",
     }
+    // What xAI answers a poll of a video job its moderation rejected.
+    const xai = {
+      code: "imagine:content-moderated",
+      error: "Generated video rejected by content moderation.",
+      usage: { cost_in_usd_ticks: 400000000 },
+    }
+    // What MiniMax's V2 video API answers a refused prompt with: an HTTP 422 naming the code only in the message.
+    const minimax = {
+      type: "error",
+      error: {
+        type: "unprocessable_entity_error",
+        message: "video description contains sensitive content (1026)",
+        http_code: "422",
+      },
+    }
 
     expect(
-      classifyProviderFailure({ message: alibaba.message, status: 400, rawBody: JSON.stringify(alibaba) })._tag,
-    ).toBe("ContentPolicy")
+      [
+        classifyProviderFailure({ message: alibaba.message, status: 400, rawBody: JSON.stringify(alibaba) }),
+        classifyProviderFailure({ message: xai.error, status: 400, rawBody: JSON.stringify(xai) }),
+        classifyProviderFailure({ message: minimax.error.message, status: 422, rawBody: JSON.stringify(minimax) }),
+      ].map((failure) => failure._tag),
+    ).toEqual(["ContentFilter", "ContentFilter", "ContentFilter"])
   })
 
   test("classifies NewAPI word-filter rejections reported as HTTP 500", () => {
@@ -530,7 +521,7 @@ describe("provider error classification", () => {
     }
 
     const failure = classifyProviderFailure({ message, status: 500, rawBody: JSON.stringify(newapi) })
-    expect(failure._tag).toBe("ContentPolicy")
+    expect(failure._tag).toBe("ContentFilter")
     expect(new AIError({ reason: failure }).isRetryable).toBe(false)
   })
 
@@ -560,7 +551,7 @@ describe("provider error classification", () => {
         (body) =>
           classifyProviderFailure({ message: body.error.message, status: 400, rawBody: JSON.stringify(body) })._tag,
       ),
-    ).toEqual(["ContentPolicy", "ContentPolicy"])
+    ).toEqual(["ContentFilter", "ContentFilter"])
   })
 
   test("recovers policy codes that OpenCode Zen preserves only in its message label", () => {
@@ -575,7 +566,7 @@ describe("provider error classification", () => {
 
     expect(
       classifyProviderFailure({ message: zen.error.message, status: 400, rawBody: JSON.stringify(zen) })._tag,
-    ).toBe("ContentPolicy")
+    ).toBe("ContentFilter")
   })
 
   test("classifies Gemini terms-of-use refusals as policy rejections, not authentication failures", () => {
@@ -588,7 +579,7 @@ describe("provider error classification", () => {
         (body) =>
           classifyProviderFailure({ message: body.error.message, status: 403, rawBody: JSON.stringify(body) })._tag,
       ),
-    ).toEqual(["ContentPolicy", "ContentPolicy"])
+    ).toEqual(["ContentFilter", "ContentFilter"])
   })
 
   test("keeps invalid_prompt schema validation failures as invalid requests", () => {
@@ -620,8 +611,8 @@ describe("provider error classification", () => {
 
   test("classifies transient client statuses as provider internal", () => {
     expect([408, 409].map((status) => classifyProviderFailure({ message: `HTTP ${status}`, status })._tag)).toEqual([
-      "ProviderInternal",
-      "ProviderInternal",
+      "Provider",
+      "Provider",
     ])
   })
 
@@ -644,25 +635,24 @@ describe("provider error classification", () => {
     )
     expect(isRetryable(new AIError({ reason: classifyProviderFailure({ message: messages[0] }) }))).toBe(false)
     const unknown = classifyProviderFailure({ message: "provider returned an unrecognized failure" })
-    expect(unknown._tag).toBe("UnknownProvider")
+    expect(unknown).toMatchObject({ _tag: "Provider", problem: "unknown" })
     expect(isRetryable(new AIError({ reason: unknown }))).toBe(true)
   })
 
   test("prioritizes transient statuses over model and generic request text", () => {
     const messages = ["model not found", "invalid request"]
     for (const message of messages) {
-      expect([408, 409, 429, 500, 503].map((status) => classifyProviderFailure({ message, status })._tag)).toEqual([
-        "ProviderInternal",
-        "ProviderInternal",
-        "RateLimit",
-        "ProviderInternal",
-        "ProviderInternal",
-      ])
+      for (const status of [408, 409, 500, 503])
+        expect(classifyProviderFailure({ message, status })).toMatchObject({ _tag: "Provider", problem: "internal" })
+      expect(classifyProviderFailure({ message, status: 429 })._tag).toBe("RateLimit")
     }
     expect(classifyProviderFailure({ message: "invalid request", status: 400 })._tag).toBe("InvalidRequest")
     expect(classifyProviderFailure({ message: "invalid request", status: 422 })._tag).toBe("InvalidRequest")
     expect(classifyProviderFailure({ message: "invalid request" })._tag).toBe("InvalidRequest")
-    expect(classifyProviderFailure({ message: "invalid request", status: 200 })._tag).toBe("UnknownProvider")
+    expect(classifyProviderFailure({ message: "invalid request", status: 200 })).toMatchObject({
+      _tag: "Provider",
+      problem: "unknown",
+    })
   })
 
   test("classifies deterministic parameter validation text without a status", () => {
@@ -679,12 +669,8 @@ describe("provider error classification", () => {
       Array(messages.length).fill("InvalidRequest"),
     )
     for (const message of messages) {
-      expect([408, 409, 500, 503].map((status) => classifyProviderFailure({ message, status })._tag)).toEqual([
-        "ProviderInternal",
-        "ProviderInternal",
-        "ProviderInternal",
-        "ProviderInternal",
-      ])
+      for (const status of [408, 409, 500, 503])
+        expect(classifyProviderFailure({ message, status })).toMatchObject({ _tag: "Provider", problem: "internal" })
       expect(classifyProviderFailure({ message, status: 429 })._tag).toBe("RateLimit")
     }
   })
@@ -725,10 +711,7 @@ describe("provider error classification", () => {
   })
 
   test("classifies stateless model and parameter rejections", () => {
-    const failures = [
-      { message: "No model found for foo" },
-      { message: "invalid value for parameter temperature" },
-    ]
+    const failures = [{ message: "No model found for foo" }, { message: "invalid value for parameter temperature" }]
 
     expect(failures.map((failure) => classifyProviderFailure(failure)._tag)).toEqual([
       "InvalidRequest",
@@ -741,9 +724,9 @@ describe("provider error classification", () => {
 
   test("classifies deterministic parameter text before conflicting rate-limit wording", () => {
     expect(classifyProviderFailure({ message: "invalid value for parameter rate_limit" })._tag).toBe("InvalidRequest")
-    expect(
-      classifyProviderFailure({ message: "invalid value for parameter rate_limit, please try again" })._tag,
-    ).toBe("RateLimit")
+    expect(classifyProviderFailure({ message: "invalid value for parameter rate_limit, please try again" })._tag).toBe(
+      "RateLimit",
+    )
   })
 
   test("keeps transient statuses and explicit retry instructions ahead of auth heuristics", () => {
@@ -770,11 +753,11 @@ describe("provider error classification", () => {
       "Authentication",
       "Authentication",
       "Authentication",
-      "ProviderInternal",
+      "Provider",
       "RateLimit",
-      "ProviderInternal",
+      "Provider",
       "Authentication",
-      "ProviderInternal",
+      "Provider",
       "Authentication",
       "Authentication",
     ])
@@ -790,7 +773,7 @@ describe("provider error classification", () => {
 
   test("does not let retry headers bypass accepted transport write safety", () => {
     const error = new AIError({
-      reason: new TransportError({
+      reason: new AIError.Network({
         message: "accepted write failed",
         transport: "websocket",
         operation: "write",
@@ -805,11 +788,11 @@ describe("provider error classification", () => {
   test("does not let retry headers promote permanent error categories", () => {
     const http = new HttpContext({ url: "https://example.com", status: 500, headers: { "x-should-retry": "true" } })
     const reasons = [
-      new AuthenticationError({ message: "Invalid token", http }),
-      new InvalidRequestError({ message: "No model found for foo", http }),
-      new ContentPolicyError({ message: "Blocked", http }),
-      new UnsupportedOperationError({ message: "Unsupported", operation: "compact", http }),
-      new TimeoutError({ message: "Timed out", http }),
+      new AIError.Authentication({ message: "Invalid token", http }),
+      new AIError.InvalidRequest({ message: "No model found for foo", http }),
+      new AIError.ContentFilter({ message: "Blocked", http }),
+      new AIError.Unsupported({ message: "Unsupported", operation: "compact", http }),
+      new AIError.Timeout({ message: "Timed out", scope: "poll", http }),
     ]
 
     expect(reasons.map((reason) => isRetryable(new AIError({ reason })))).toEqual(Array(reasons.length).fill(false))
@@ -817,7 +800,7 @@ describe("provider error classification", () => {
 
   test("does not let retry headers promote non-incomplete provider output", () => {
     const error = new AIError({
-      reason: new InvalidProviderOutputError({
+      reason: new AIError.InvalidOutput({
         message: "invalid provider output",
         http: new HttpContext({ url: "https://example.com", status: 500, headers: { "x-should-retry": "true" } }),
       }),
@@ -828,7 +811,8 @@ describe("provider error classification", () => {
 
   test("allows transient retry headers to veto a retry", () => {
     const error = new AIError({
-      reason: new ProviderInternalError({
+      reason: new AIError.Provider({
+        problem: "internal",
         message: "temporarily unavailable",
         http: new HttpContext({ url: "https://example.com", status: 503, headers: { "x-should-retry": "false" } }),
       }),
@@ -925,9 +909,9 @@ describe("provider error classification", () => {
           status: 400,
           rawBody: JSON.stringify(body),
         })
-        return reason._tag === "InvalidRequest" ? reason.classification : reason._tag
+        return reason._tag
       }),
-    ).toEqual(["context-overflow", "context-overflow", "context-overflow"])
+    ).toEqual(["ContextOverflow", "ContextOverflow", "ContextOverflow"])
   })
 
   test("classifies Z.ai sensitive content rejections as content policy", () => {
@@ -939,7 +923,7 @@ describe("provider error classification", () => {
         status: 400,
         rawBody: JSON.stringify({ error: { code: "1301", message } }),
       })._tag,
-    ).toBe("ContentPolicy")
+    ).toBe("ContentFilter")
   })
 
   test("keeps Z.ai throttling and overload retryable", () => {
@@ -970,7 +954,7 @@ describe("provider error classification", () => {
         }),
       })
       expect(error.reason._tag).toBe("RateLimit")
-      expect(error.details.kind === "context-overflow").toBe(false)
+      expect(error.reason._tag === "ContextOverflow").toBe(false)
       expect(error.isRetryable).toBe(true)
     }
     expect(isContextOverflowMessage("Too many tokens, please wait before trying again.")).toBe(false)
@@ -1018,7 +1002,7 @@ describe("provider error classification", () => {
       for (const message of ["Token limit exceeded", "Too many tokens, please try again later"]) {
         const error = new AIError({ reason: classifyProviderFailure({ ...input, message }) })
         expect(error.reason._tag).toBe("RateLimit")
-        expect(error.details.kind === "context-overflow").toBe(false)
+        expect(error.reason._tag === "ContextOverflow").toBe(false)
         expect(error.isRetryable).toBe(true)
       }
     }
@@ -1028,7 +1012,7 @@ describe("provider error classification", () => {
         status: 400,
         data: { code: "ValidationException" },
       }),
-    ).toMatchObject({ _tag: "InvalidRequest", classification: "context-overflow" })
+    ).toMatchObject({ _tag: "ContextOverflow" })
   })
 
   test("does not let substituted server codes make a 4xx retryable", () => {
@@ -1045,11 +1029,11 @@ describe("provider error classification", () => {
     ).toEqual(["InvalidRequest", "InvalidRequest"])
     // Without a contradicting status the same codes still mark provider trouble.
     expect(classifyProviderFailure({ message: openai.error.message, rawBody: JSON.stringify(openai) })._tag).toBe(
-      "ProviderInternal",
+      "Provider",
     )
     expect(
       classifyProviderFailure({ message: openai.error.message, status: 200, rawBody: JSON.stringify(openai) })._tag,
-    ).toBe("ProviderInternal")
+    ).toBe("Provider")
   })
 
   test("classifies nested provider codes when a top-level code is also present", () => {
@@ -1059,34 +1043,33 @@ describe("provider error classification", () => {
         '{"code":"bad_request","error":{"code":"server_error"}}',
         '{"code":"bad_request","error":{"type":"invalid_request_error"}}',
       ].map((message) => classifyProviderFailure({ message })._tag),
-    ).toEqual(["QuotaExceeded", "ProviderInternal", "InvalidRequest"])
+    ).toEqual(["QuotaExceeded", "Provider", "InvalidRequest"])
   })
 
   test("leaves unrecognized failures unclassified for the retry default", () => {
-    expect(classifyProviderFailure({ message: '{"error":{"message":"no_kv_space"}}' })._tag).toBe("UnknownProvider")
-    expect(classifyProviderFailure({ message: '{"type":"error","error":{"code":123}}' })._tag).toBe("UnknownProvider")
-    expect(classifyProviderFailure({ message: "not-json" })._tag).toBe("UnknownProvider")
-    expect(classifyProviderFailure({ message: "network error" })._tag).toBe("UnknownProvider")
+    expect(classifyProviderFailure({ message: '{"error":{"message":"no_kv_space"}}' })._tag).toBe("Provider")
+    expect(classifyProviderFailure({ message: '{"type":"error","error":{"code":123}}' })._tag).toBe("Provider")
+    expect(classifyProviderFailure({ message: "not-json" })._tag).toBe("Provider")
+    expect(classifyProviderFailure({ message: "network error" })._tag).toBe("Provider")
   })
 })
 
 describe("provider error rawBody classification", () => {
   test("classifies provider envelopes without separate code inputs", () => {
     const cases = [
-      ['{"type":"error","error":{"type":"overloaded_error","message":"Try again"}}', "ProviderInternal"],
+      ['{"type":"error","error":{"type":"overloaded_error","message":"Try again"}}', "Provider"],
       ['{"error":{"code":"insufficient_quota","message":"Request failed"}}', "QuotaExceeded"],
       [
         '{"type":"response.failed","response":{"error":{"code":"authentication_error","message":"Denied"}}}',
         "Authentication",
       ],
-      ['{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Try again"}}', "ProviderInternal"],
+      ['{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Try again"}}', "Provider"],
       ['{"exception":{"type":"throttlingException","details":{"message":"Try again"}}}', "RateLimit"],
     ] as const
     for (const [rawBody, expected] of cases) {
       const reason = classifyProviderFailure({ message: "Request failed", rawBody })
       expect(reason._tag).toBe(expected)
       expect(reason.body).toBe(rawBody)
-      expect(reason).not.toHaveProperty("code")
     }
   })
 
@@ -1112,7 +1095,7 @@ describe("provider error rawBody classification", () => {
       status: 413,
       rawBody: JSON.stringify({ errors: [{ message, code: 5021 }], success: false, result: {}, messages: [] }),
     })
-    expect(reason._tag === "InvalidRequest" ? reason.classification : reason._tag).toBe("context-overflow")
+    expect(reason._tag).toBe("ContextOverflow")
   })
 
   test("classifies Amazon Nova input token rejections as context overflow", () => {
@@ -1129,7 +1112,7 @@ describe("provider error rawBody classification", () => {
         body: JSON.stringify({ message }),
       }),
     })
-    expect(reason._tag === "InvalidRequest" ? reason.classification : reason._tag).toBe("context-overflow")
+    expect(reason._tag).toBe("ContextOverflow")
   })
 
   test("separates Cohere prompt overflow from output limit rejections", () => {
@@ -1139,18 +1122,18 @@ describe("provider error rawBody classification", () => {
         status: 400,
         rawBody: JSON.stringify({ error_type: "TOO_MANY_TOKENS", message }),
       })
-      return reason._tag === "InvalidRequest" ? reason.classification : reason._tag
+      return reason._tag
     }
     expect(
       classify(
         "too many tokens: size limit exceeded by 168512 tokens. Try using shorter or fewer inputs. The limit for this model is 132000 tokens.",
       ),
-    ).toBe("context-overflow")
+    ).toBe("ContextOverflow")
     expect(
       classify(
         "too many tokens: max tokens must be less than or equal to 4096, the maximum output length for this model - received 1000000.",
       ),
-    ).toBeUndefined()
+    ).toBe("InvalidRequest")
   })
 
   test("classifies invalid API keys reported as HTTP 400 as authentication failures", () => {
@@ -1192,8 +1175,7 @@ describe("provider error rawBody classification", () => {
       message: "Request failed",
       rawBody: '{"error":{"message":"This model\'s maximum context length is 40960 tokens"}}',
     })
-    expect(reason._tag).toBe("InvalidRequest")
-    expect(reason).toMatchObject({ classification: "context-overflow" })
+    expect(reason._tag).toBe("ContextOverflow")
   })
 
   test("extracts nested codes from the raw payload", () => {
@@ -1243,21 +1225,79 @@ describe("provider error messages", () => {
     )
   })
 
-  test("ignores blank, non-string, and non-JSON messages", () => {
+  test("unwraps array-wrapped Google/Vertex error envelopes for message and code", () => {
+    const quotaMessage = "Quota exceeded for aiplatform.googleapis.com/global_online_prediction_requests_per_base_model"
+    const quotaBody = JSON.stringify([
+      {
+        error: {
+          code: 429,
+          message: quotaMessage,
+          status: "RESOURCE_EXHAUSTED",
+        },
+      },
+    ])
+
+    const extracted = providerErrorMessage(quotaBody)
+    expect(extracted).toBe(quotaMessage)
+
+    const quotaError = new AIError({
+      reason: classifyProviderFailure({
+        message: extracted ?? "",
+        status: 429,
+        rawBody: quotaBody,
+      }),
+    })
+    expect(quotaError.reason._tag).toBe("QuotaExceeded")
+    expect(quotaError.message).toBe(quotaMessage)
+    expect(quotaError.code).toBe("RESOURCE_EXHAUSTED")
+
+    const authBody = JSON.stringify([
+      {
+        error: {
+          code: 400,
+          message: "API key not valid.",
+          status: "INVALID_ARGUMENT",
+          details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "API_KEY_INVALID" }],
+        },
+      },
+    ])
+    const authError = new AIError({
+      reason: classifyProviderFailure({
+        message: providerErrorMessage(authBody) ?? "",
+        status: 400,
+        rawBody: authBody,
+      }),
+    })
+    expect(authError.reason._tag).toBe("Authentication")
+    expect(authError.message).toBe("API key not valid.")
+    expect(authError.code).toBe("INVALID_ARGUMENT")
+  })
+
+  test("ignores blank, non-string, non-JSON, and non-singleton-error array messages", () => {
+    const nonSingletonArrays = [
+      "[]",
+      '[{"message":"outer"}]',
+      '[{"error":"plain"}]',
+      '[{"error":{"message":"a"}},{"error":{"message":"b"}}]',
+    ]
     expect(
       [
         '{"error":{"message":"  "}}',
         '{"message":{"detail":[{"msg":"too high"}]}}',
         '{"errors":[]}',
         "invalid parameter",
+        ...nonSingletonArrays,
       ].map(providerErrorMessage),
-    ).toEqual([undefined, undefined, undefined, undefined])
+    ).toEqual(Array(8).fill(undefined))
+    for (const rawBody of nonSingletonArrays) {
+      expect(new AIError({ reason: classifyProviderFailure({ message: "failed", rawBody }) }).code).toBeUndefined()
+    }
   })
 })
 
-describe("AIError details", () => {
+describe("AIError reason", () => {
   const rateLimit = new AIError({
-    reason: new RateLimitError({
+    reason: new AIError.RateLimit({
       message: "Rate limit reached",
       http: new HttpContext({ url: "https://api.test/v1", status: 429, headers: { "retry-after": "2" } }),
       retryAfterMs: 2000,
@@ -1273,113 +1313,46 @@ describe("AIError details", () => {
     }),
   })
   const transport = new AIError({
-    reason: new TransportError({ message: "socket hang up", transport: "http", operation: "request" }),
-  })
-
-  test("reads each kind's fields from the reason", () => {
-    expect([rateLimit.details, invalidRequest.details, transport.details]).toStrictEqual([
-      { kind: "rate-limit", status: 429, code: undefined, retryAfterMs: 2000 },
-      { kind: "invalid-request", status: 404, code: "model_not_found", parameter: undefined },
-      { kind: "network", code: undefined },
-    ])
-    expect(
-      new AIError({
-        reason: new TransportError({ message: "reset", transport: "http", operation: "read", code: "ECONNRESET" }),
-      }).details,
-    ).toStrictEqual({ kind: "network", code: "ECONNRESET" })
+    reason: new AIError.Network({ message: "socket hang up", transport: "http", operation: "request" }),
   })
 
   const message = "failed"
-  // One of each reason, and of each value of the fields a kind is read from.
-  const everyReason = [
-    new InvalidRequestError({ message, classification: "context-overflow" }),
-    new InvalidRequestError({ message, classification: "payload-too-large" }),
-    new InvalidRequestError({ message, classification: "media-limit" }),
-    new InvalidRequestError({ message, classification: "invalid-reasoning" }),
-    new InvalidRequestError({ message }),
-    new UnsupportedOperationError({ message, operation: "compact" }),
-    new AuthenticationError({ message }),
-    new RateLimitError({ message }),
-    new QuotaExceededError({ message }),
-    new ContentPolicyError({ message }),
-    new ProviderInternalError({ message }),
-    new TransportError({ message, transport: "http", operation: "request", code: "Timeout" }),
-    new TransportError({ message, transport: "websocket", operation: "read" }),
-    new InvalidProviderOutputError({ message }),
-    new InvalidProviderOutputError({ message, classification: "incomplete-stream" }),
-    new UnknownProviderError({ message }),
-    new TimeoutError({ message, timeoutMs: 1000 }),
-  ].map((reason) => new AIError({ reason }))
+  const transportTimeout = (scope?: "headers" | "chunk" | "total") =>
+    new AIError.Timeout({ message, operation: "read", scope })
+  // One of each reason, and of each value of the fields its retryability reads.
+  const cases = [
+    [new AIError.ContextOverflow({ message }), false],
+    [new AIError.PayloadTooLarge({ message }), false],
+    [new AIError.MediaLimit({ message }), false],
+    [new AIError.InvalidReasoning({ message }), false],
+    [new AIError.InvalidRequest({ message }), false],
+    [new AIError.Unsupported({ message, operation: "compact" }), false],
+    [new AIError.ProviderConfiguration({ message, provider: ProviderID.make("azure") }), false],
+    [new AIError.Authentication({ message }), false],
+    [new AIError.RateLimit({ message }), true],
+    [new AIError.QuotaExceeded({ message }), true],
+    [new AIError.ContentFilter({ message }), false],
+    [new AIError.Provider({ problem: "internal", message }), true],
+    [new AIError.Provider({ problem: "incomplete-stream", message }), true],
+    [new AIError.Provider({ problem: "unknown", message }), true],
+    [new AIError.InvalidOutput({ message, route: "openai-chat" }), false],
+    [transportTimeout("headers"), true],
+    [transportTimeout("chunk"), true],
+    [transportTimeout("total"), true],
+    [transportTimeout(), true],
+    [new AIError.Timeout({ scope: "poll", message, timeoutMs: 1000 }), false],
+    [new AIError.Network({ message, transport: "websocket", operation: "read" }), true],
+    [new AIError.Network({ message, transport: "websocket", operation: "write", delivery: "accepted" }), false],
+    [new AIError.Network({ message, transport: "websocket", operation: "read", delivery: "rejected" }), false],
+  ] as const
+  const everyReason = cases.map(([reason]) => new AIError({ reason }))
 
-  test("names every reason's kind", () => {
-    expect(everyReason.map((error) => error.details.kind)).toEqual([
-      "context-overflow",
-      "payload-too-large",
-      "media-limit",
-      "invalid-reasoning",
-      "invalid-request",
-      "unsupported",
-      "auth",
-      "rate-limit",
-      "quota-exceeded",
-      "content-filter",
-      "provider",
-      "timeout",
-      "network",
-      "invalid-output",
-      "provider",
-      "provider",
-      "timeout",
-    ])
-  })
-
-  test("provider kinds split by retryability, timeouts name their scope, and the guards read any value", () => {
-    const transportTimeout = (timeout?: "headers" | "chunk" | "total") =>
-      new TransportError({ message, transport: "http", operation: "read", code: "Timeout", timeout })
-    const cases = [
-      [new ProviderInternalError({ message }), { kind: "provider" }, true],
-      [new UnknownProviderError({ message }), { kind: "provider" }, true],
-      [new InvalidProviderOutputError({ message, classification: "incomplete-stream" }), { kind: "provider" }, true],
-      [
-        new InvalidProviderOutputError({ message, route: "openai-chat" }),
-        { kind: "invalid-output", route: "openai-chat" },
-        false,
-      ],
-      [transportTimeout("headers"), { kind: "timeout", scope: "headers" }, true],
-      [transportTimeout("chunk"), { kind: "timeout", scope: "chunk" }, true],
-      [transportTimeout("total"), { kind: "timeout", scope: "total" }, true],
-      [transportTimeout(), { kind: "timeout" }, true],
-      [new TimeoutError({ message, timeoutMs: 1000 }), { kind: "timeout", scope: "poll", timeoutMs: 1000 }, false],
-    ] as const
-    for (const [reason, details, retryable] of cases) {
-      const error = new AIError({ reason })
-      expect(error.details).toMatchObject(details)
-      expect([error.isRetryable, isRetryable(error)]).toEqual([retryable, retryable])
-    }
-    const overflow = new AIError({ reason: new InvalidRequestError({ message, classification: "context-overflow" }) })
-    expect([overflow.isContextOverflow, isContextOverflow(overflow)]).toEqual([true, true])
+  test("each reason says whether sending again may work, and the guards read any value", () => {
+    expect(everyReason.map((error) => [error.reason._tag, error.isRetryable, isRetryable(error)])).toEqual(
+      cases.map(([reason, retryable]) => [reason._tag, retryable, retryable]),
+    )
     expect(everyReason.filter(isContextOverflow)).toEqual([everyReason[0]])
     expect([isRetryable(new Error("retry")), isContextOverflow("context-overflow")]).toEqual([false, false])
-  })
-
-  test("context-overflow, payload-too-large, media-limit and invalid-reasoning are exactly the classified invalid requests", () => {
-    const classified = (error: AIError, classification: string) =>
-      error.reason._tag === "InvalidRequest" && error.reason.classification === classification
-    for (const error of everyReason) {
-      expect(error.details.kind === "context-overflow").toBe(classified(error, "context-overflow"))
-      expect(error.details.kind === "payload-too-large").toBe(classified(error, "payload-too-large"))
-      expect(error.details.kind === "media-limit").toBe(classified(error, "media-limit"))
-      expect(error.details.kind === "invalid-reasoning").toBe(classified(error, "invalid-reasoning"))
-    }
-  })
-
-  test("details carry the same status, code and retry delay as the getters", () => {
-    for (const error of [rateLimit, invalidRequest, transport, ...everyReason]) {
-      const details = error.details
-      if ("status" in details) expect(details.status).toBe(error.status)
-      if ("code" in details) expect(details.code).toBe(error.code)
-      if ("retryAfterMs" in details) expect(details.retryAfterMs).toBe(error.retryAfterMs)
-    }
   })
 
   test("status", () => {
@@ -1390,7 +1363,7 @@ describe("AIError details", () => {
     expect([rateLimit.code, invalidRequest.code, transport.code]).toEqual([undefined, "model_not_found", undefined])
     expect(
       new AIError({
-        reason: new TransportError({ message: "reset", transport: "http", operation: "read", code: "ECONNRESET" }),
+        reason: new AIError.Network({ message: "reset", transport: "http", operation: "read", code: "ECONNRESET" }),
       }).code,
     ).toBe("ECONNRESET")
   })
@@ -1400,10 +1373,33 @@ describe("AIError details", () => {
     expect([rateLimit.isRetryable, invalidRequest.isRetryable, transport.isRetryable]).toEqual([true, false, true])
   })
 
-  test("retryHint applies to failed responses, not streams that drop after a successful one", () => {
+  test("a Go-active free-limit refusal stays a non-retryable quota even with a retry hint", () => {
+    const body = JSON.stringify({
+      type: "error",
+      error: { type: "FreeLimitGoActiveError", message: "Free usage limit reached." },
+      metadata: { workspace: "wrk_go", reason: "go_active" },
+    })
+    const failure = classifyProviderFailure({ message: "Free usage limit reached.", status: 429, rawBody: body })
+    expect(failure._tag).toBe("QuotaExceeded")
+    expect(
+      new AIError({
+        reason: new AIError.QuotaExceeded({
+          message: "Free usage limit reached.",
+          body,
+          http: new HttpContext({
+            url: "https://opencode.ai/inference/openai/v1/chat/completions",
+            status: 429,
+            headers: { "x-should-retry": "true" },
+          }),
+        }),
+      }).isRetryable,
+    ).toBe(false)
+  })
+
+  test("x-should-retry applies to failed responses, not streams that drop after a successful one", () => {
     const failure = (status: number, hint: string) =>
       new AIError({
-        reason: new TransportError({
+        reason: new AIError.Network({
           message: "Connection lost while reading the response: ECONNRESET",
           transport: "http",
           operation: "read",
@@ -1412,9 +1408,7 @@ describe("AIError details", () => {
         }),
       })
 
-    expect([failure(500, "false").retryHint, failure(500, "true").retryHint]).toEqual([false, true])
-    expect([failure(200, "false").retryHint, failure(200, "true").retryHint]).toEqual([undefined, undefined])
-    expect(failure(500, "false").isRetryable).toBe(false)
+    expect([failure(500, "false").isRetryable, failure(500, "true").isRetryable]).toEqual([false, true])
     expect(failure(200, "false").isRetryable).toBe(true)
   })
 
@@ -1424,5 +1418,31 @@ describe("AIError details", () => {
       undefined,
       undefined,
     ])
+  })
+
+  test("withContext extracts provider codes when code was omitted and ignores non-provider reasons", () => {
+    const body = JSON.stringify({ error: { code: "model_not_found", message: "bad" } })
+    const fromBody = withContext(new AIError.InvalidRequest({ message: "bad" }), { body })
+    expect(fromBody._tag === "InvalidRequest" && fromBody.code).toBe("model_not_found")
+
+    const http = new HttpContext({
+      url: "https://bedrock-runtime.us-east-1.amazonaws.com/model/claude/converse-stream",
+      status: 429,
+      headers: { "x-amzn-errortype": "ThrottlingException:http://internal.amazon.com/coral/com.amazon.bedrock/" },
+    })
+    const fromHeader = withContext(new AIError.RateLimit({ message: "throttled" }), { http })
+    expect(fromHeader._tag === "RateLimit" && fromHeader.code).toBe("ThrottlingException")
+
+    const preserved = withContext(new AIError.InvalidRequest({ message: "bad", code: "already_set" }), { body })
+    expect(preserved._tag === "InvalidRequest" && preserved.code).toBe("already_set")
+
+    const network = withContext(new AIError.Network({ message: "reset", transport: "http", operation: "read" }), {
+      body,
+      http,
+    })
+    expect(network._tag === "Network" && network.code).toBeUndefined()
+
+    const timeout = withContext(new AIError.Timeout({ message: "timed out" }), { body, http })
+    expect("code" in timeout).toBe(false)
   })
 })

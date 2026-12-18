@@ -236,15 +236,56 @@ async function waitForReady(url: string, headers: HeadersInit) {
   throw new Error("Compiled service did not become ready")
 }
 
+// Reads the Rune Web UI from the binary's embedded archive: the HTML shell, entry module script (boot.js),
+// wasm-bindgen JS glue (app.js), and Wasm binary (app_bg.wasm), checking ETag revalidation and MIME types.
 async function verifyWebUi(url: string) {
-  const shell = await loopbackRequest(new URL("/", url), { signal: AbortSignal.timeout(5_000) })
+  const shell = await loopbackRequest(url, { signal: AbortSignal.timeout(5_000) })
   const html = await shell.text()
   if (shell.status !== 200 || !html.includes("<html")) throw new Error("Compiled service did not serve the web UI")
-  const script = html.match(/<script[^>]*\bsrc="(\/_assets\/[^\"]+\.js)"/)?.[1]
+  if (shell.headers.get("cache-control") !== "no-cache" || !shell.headers.get("etag"))
+    throw new Error("Compiled web UI shell is missing no-cache/ETag headers")
+  const script = html.match(/<script\b[^>]*\bsrc="([^"?#]+\.js(?:\?[^"#]*)?)"/i)?.[1]
   if (!script) throw new Error("Compiled web UI names no entry script")
-  const entry = await loopbackRequest(new URL(script, url), { signal: AbortSignal.timeout(5_000) })
-  if (entry.status !== 200 || (await entry.text()).length === 0)
+  const entryUrl = new URL(script, url)
+  const entry = await loopbackRequest(entryUrl, { signal: AbortSignal.timeout(5_000) })
+  const entryEtag = entry.headers.get("etag")
+  if (
+    entry.status !== 200 ||
+    !(entry.headers.get("content-type") ?? "").includes("javascript") ||
+    entry.headers.get("cache-control") !== "no-cache" ||
+    !entryEtag ||
+    (await entry.text()).length === 0
+  )
     throw new Error(`Compiled service did not serve ${script}`)
+  const revalidated = await loopbackRequest(entryUrl, {
+    headers: { "if-none-match": entryEtag },
+    signal: AbortSignal.timeout(5_000),
+  })
+  if (revalidated.status !== 304) throw new Error(`Compiled service did not revalidate ${script} with 304`)
+
+  const appJs = await loopbackRequest(new URL("app.js", url), { signal: AbortSignal.timeout(5_000) })
+  if (
+    appJs.status !== 200 ||
+    !(appJs.headers.get("content-type") ?? "").includes("javascript") ||
+    (await appJs.text()).length === 0
+  )
+    throw new Error("Compiled service did not serve app.js")
+
+  const wasm = await loopbackRequest(new URL("app_bg.wasm", url), {
+    maxResponseBytes: 128 * 1024 * 1024,
+    signal: AbortSignal.timeout(5_000),
+  })
+  const wasmBytes = new Uint8Array(await wasm.arrayBuffer())
+  if (
+    wasm.status !== 200 ||
+    !(wasm.headers.get("content-type") ?? "").includes("application/wasm") ||
+    wasmBytes.length < 4 ||
+    wasmBytes[0] !== 0x00 ||
+    wasmBytes[1] !== 0x61 ||
+    wasmBytes[2] !== 0x73 ||
+    wasmBytes[3] !== 0x6d
+  )
+    throw new Error("Compiled service did not serve a valid app_bg.wasm")
 }
 
 function exitsWithin(process: Bun.Subprocess, milliseconds: number) {

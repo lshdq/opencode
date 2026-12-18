@@ -84,29 +84,18 @@ export const authorizedRequest = Effect.fnUntraced(function* (
 ) {
   const remote = yield* ServerAuth.Remote
   if (remote?.credential) return remote.source === request.source && remote.active()
-  return (
-    ServerAuth.authorized(yield* credentialFromRequest(request), config) || authorizedSessionCookie(request, config)
-  )
+  return ServerAuth.authorized(yield* credentialFromRequest(request), config)
 })
 
-/** Whether the request signs in with a session a pairing link issued rather than the server password, which wins. */
+/** Whether the request signs in with a session token issued by a pairing link rather than the server password. */
 export function pairedRequest(request: HttpServerRequest.HttpServerRequest, config: ServerAuth.Info) {
   return credentialFromRequest(request).pipe(
-    Effect.map((credential) => {
-      const session = ServerAuth.verifySession(Redacted.value(credential.password), config)
-      if (!session && ServerAuth.authorized(credential, config)) return false
-      return session || authorizedSessionCookie(request, config)
-    }),
+    Effect.map(
+      (credential) =>
+        credential.username === config.username &&
+        ServerAuth.verifySession(Redacted.value(credential.password), config),
+    ),
   )
-}
-
-function authorizedSessionCookie(request: HttpServerRequest.HttpServerRequest, config: ServerAuth.Info) {
-  const token = request.cookies[ServerAuth.sessionCookieName(request.headers.host)]
-  if (!token) return false
-  // Same-site pages on other ports still send this cookie, so only same-origin requests may use it.
-  const origin = request.headers.origin
-  if (origin !== undefined && URL.parse(origin)?.host !== request.headers.host) return false
-  return ServerAuth.verifySession(token, config)
 }
 
 export const authorizationLayer = Layer.effect(
@@ -139,10 +128,7 @@ export const authorizationLayer = Layer.effect(
         if (route.route.path === MACHINE_LINK_PATH && isWebSocketUpgrade(request)) return yield* effect
         // Media elements cannot send credentials, so a machine file read may carry a signed ticket instead. Verify the
         // ticket against the router's parsed path here so authorization and handler see the exact same parameters.
-        if (
-          route.route.path === MACHINE_FILE_READ_PATH &&
-          (request.method === "GET" || request.method === "HEAD")
-        ) {
+        if (route.route.path === MACHINE_FILE_READ_PATH && (request.method === "GET" || request.method === "HEAD")) {
           const ticket = singleSearchParam(params, MACHINE_FILE_TICKET_QUERY)
           const path = singleSearchParam(params, "path")
           if (ticket !== undefined && path !== undefined && ServerAuth.verifyFileTicket(ticket, path, config))
