@@ -21,7 +21,7 @@ function durable(sessionID: string) {
   return { aggregateID: sessionID, seq: ++sequence, version: 1 as const }
 }
 
-// TC-001..007: real SSE -> ClientProvider -> createData projection -> plugin adapter
+// TC-001..008: real SSE -> ClientProvider -> createData projection -> plugin adapter
 // -> AttentionProvider -> LogProvider. Both native channels stay disabled throughout.
 async function setup(active?: () => Promise<Response>, observe?: { reconciledShell(id: string): void; status(): void }) {
   const events = createEventStream()
@@ -38,10 +38,14 @@ async function setup(active?: () => Promise<Response>, observe?: { reconciledShe
     time: { created: 0, updated: 0 }, title: "PRIVATE SESSION TITLE",
   }))
   let activeReads = 0
-  const calls = createFetch((url) => {
+  const snapshots = new Map<string, SessionInfo | Promise<SessionInfo> | (() => Promise<Response>)>(
+    infos.map((info) => [`/api/session/${info.id}`, info]),
+  )
+  const calls = createFetch(async (url) => {
     if (url.pathname === "/api/session/active" && ++activeReads > 1 && active) return active()
-    const info = infos.find((info) => url.pathname === `/api/session/${info.id}`)
-    if (info) return json({ data: info })
+    const snapshot = snapshots.get(url.pathname)
+    if (typeof snapshot === "function") return snapshot()
+    if (snapshot) return json({ data: await snapshot })
     if (/^\/api\/session\/[^/]+\/children$/.test(url.pathname)) return json({ data: [], cursor: {} })
   }, events)
   let data!: ReturnType<typeof useData>
@@ -82,13 +86,13 @@ async function setup(active?: () => Promise<Response>, observe?: { reconciledShe
   }
   const app = await testRender(() => (
     <TestTuiContexts log={(level, _message, tags) => logs.push({ level, tags })}>
-      <ClientProvider api={createApi(calls.fetch)}>
-        <DataProvider directory={directory}>
-          <ConfigProvider config={createTuiResolvedConfig({ attention: { notifications: false, sound: false } })}>
+      <ConfigProvider config={createTuiResolvedConfig({ attention: { notifications: false, sound: false } })}>
+        <ClientProvider api={createApi(calls.fetch)}>
+          <DataProvider directory={directory}>
             <AttentionProvider><Probe /></AttentionProvider>
-          </ConfigProvider>
-        </DataProvider>
-      </ClientProvider>
+          </DataProvider>
+        </ClientProvider>
+      </ConfigProvider>
     </TestTuiContexts>
   ), { width: 80, height: 24 })
   await ready
@@ -100,7 +104,7 @@ async function setup(active?: () => Promise<Response>, observe?: { reconciledShe
     await current?.()
   }
   return {
-    data, attention, logs, toasts, stopNotifications,
+    data, attention, logs, toasts, snapshots, stopNotifications,
     async reconnect() {
       const connected = new Promise<void>((resolve) => {
         const off = data.on("server.connected", () => { off(); resolve() })
@@ -158,6 +162,216 @@ function enqueued(id: string, sessionID = "root"): OpenCodeEvent {
       text: "PRIVATE BACKGROUND RESULT", metadata: { source: "subagent", childID: "child", state: "completed" },
     } } } }
 }
+
+test("TC-008: archived maintenance stays silent across SSE creation and delayed session hydration", async () => {
+  await using harness = await setup()
+  const sessionID = "maintenance"
+  const location = { directory: "/home" }
+  const title = "Memory maintenance"
+  const metadata = { homeMemoryMaintenance: true, detail: "PRIVATE METADATA" }
+  const info: SessionInfo = {
+    ...harness.data.session.get("root")!, id: sessionID, projectID: "home", location, title, metadata,
+    time: { created: 1, archived: 2, updated: 3 },
+  }
+  const response = Promise.withResolvers<SessionInfo>()
+  const path = `/api/session/${sessionID}`
+  harness.snapshots.set(path, response.promise)
+  const execute = () => [
+    { ...harness.lifecycle("started", sessionID), location },
+    { ...harness.lifecycle("succeeded", sessionID), location },
+  ]
+  try {
+    await harness.send(
+      harness.lifecycle("started"),
+      { id: "create", created: 1, type: "session.created", location, durable: durable(sessionID),
+        data: { sessionID, location, title, metadata, projectID: "home", slug: "memory", version: "1" } },
+      { id: "archive", created: 2, type: "session.archived", location, durable: durable(sessionID), data: { sessionID } },
+      ...execute(),
+    )
+    expect(harness.data.session.get(sessionID)).toBeUndefined()
+    expect(harness.logs).toContainEqual(expect.objectContaining({ tags: expect.objectContaining({
+      sessionID, phase: "suppressed", suppressionReason: "home_memory_maintenance",
+    }) }))
+    expect(harness.requests()).toEqual([])
+    response.resolve(info)
+    await harness.data.session.sync(sessionID)
+    expect(harness.data.session.get(sessionID)?.metadata).toEqual(metadata)
+    await harness.send(...execute())
+    expect(harness.data.session.status("root")).toBe("running")
+    expect(harness.requests()).toEqual([])
+    await harness.send(harness.lifecycle("succeeded"))
+    expect(harness.requests().map((request) => [request.sessionID, request.type])).toEqual([["root", "done"]])
+    // Dropping the marker leaves both the title and archived state untouched.
+    harness.snapshots.set(path, { ...info, metadata: {} })
+    await harness.send(
+      { id: "clear", created: 4, type: "session.metadata.updated", location, durable: durable(sessionID),
+        data: { sessionID, metadata: {} } },
+      ...execute(),
+    )
+    expect(harness.data.session.get(sessionID)).toMatchObject({ title, time: { archived: 2 } })
+    expect(harness.requests().map((request) => [request.sessionID, request.type])).toEqual([
+      ["root", "done"], [sessionID, "done"],
+    ])
+    expect(JSON.stringify(harness.logs.filter((log) => log.tags.component === "attention"))).not.toContain("PRIVATE")
+  } finally {
+    response.resolve(info)
+  }
+})
+
+test.each(["succeeded", "failed"] as const)("R-02: active recovery admits a new %s before the session GET returns", async (outcome) => {
+  const sessionID = "late"
+  const response = Promise.withResolvers<SessionInfo>()
+  await using harness = await setup(async () => json({ data: { [sessionID]: { type: "running" } } }))
+  harness.snapshots.set(`/api/session/${sessionID}`, response.promise)
+  try {
+    const created: OpenCodeEvent = {
+      id: "create", created: 1, type: "session.created", durable: durable(sessionID),
+      data: { sessionID, projectID: "proj_test", location: { directory }, slug: "late", version: "1" },
+    }
+    const start = harness.lifecycle("started", sessionID)
+    const old = harness.lifecycle("succeeded", sessionID)
+    await harness.send(created, start, old)
+    expect(harness.requests().map((request) => request.eventID)).toEqual([old.id])
+    harness.lifecycle("started", sessionID) // missed while disconnected
+    using recovered = createRoot((dispose) => {
+      const ready = Promise.withResolvers<void>()
+      createComputed(() => {
+        if (harness.data.session.status(sessionID) === "running") ready.resolve()
+      })
+      return { ready: ready.promise, [Symbol.dispose]: dispose }
+    })
+    await harness.reconnect()
+    await recovered.ready
+    expect(harness.data.session.get(sessionID)).toBeUndefined()
+    const fresh = harness.lifecycle(outcome, sessionID)
+    await harness.send(old, fresh)
+    expect(harness.data.session.get(sessionID)).toBeUndefined()
+    expect(harness.requests().map((request) => [request.eventID, request.type])).toEqual([
+      [old.id, "done"], [fresh.id, outcome === "succeeded" ? "done" : "error"],
+    ])
+    await harness.send(fresh, harness.lifecycle(outcome, sessionID))
+    expect(harness.requests()).toHaveLength(2)
+    expect(harness.toasts).toHaveLength(outcome === "failed" ? 1 : 0)
+  } finally {
+    response.resolve({ ...harness.data.session.get("root")!, id: sessionID })
+    await harness.data.session.sync(sessionID)
+  }
+})
+
+// Only the notification reconnect barrier reconciles an observed shell.
+function mark(id: string, sessionID = "root"): Extract<OpenCodeEvent, { type: "shell.created" }> {
+  return {
+    id, created: 0, type: "shell.created", data: { info: {
+      id, status: "running", metadata: { sessionID }, command: "test", shell: "sh",
+      file: "/test", cwd: directory, time: { started: 0 },
+    } },
+  }
+}
+
+test("R-02: a cancelled cold lookup does not keep syncing an evicted session on reconnect", async () => {
+  const sessionID = "gone"
+  const release = Promise.withResolvers<void>()
+  const barriers = new Map<string, () => void>()
+  await using harness = await setup(undefined, {
+    reconciledShell(id) { barriers.get(id)?.() },
+    status() {},
+  })
+  let reads = 0
+  harness.snapshots.set(`/api/session/${sessionID}`, async () => {
+    reads++
+    await release.promise
+    return json({ _tag: "SessionNotFoundError", sessionID, message: "Session not found" }, { status: 404 })
+  })
+  try {
+    const first = new Promise<void>((resolve) => barriers.set("first", resolve))
+    await harness.send(mark("first"), harness.lifecycle("succeeded", sessionID))
+    expect(reads).toBe(1)
+    const lookup = harness.data.session.sync(sessionID)
+    await harness.reconnect()
+    release.resolve()
+    await expect(lookup).rejects.toMatchObject({ _tag: "SessionNotFoundError", sessionID })
+    await first
+    expect(harness.data.session.missing(sessionID)).toBe(true)
+    const before = reads
+    const second = new Promise<void>((resolve) => barriers.set("second", resolve))
+    await harness.send(mark("second"))
+    await harness.reconnect()
+    await second
+    expect(reads).toBe(before)
+    expect(harness.requests()).toEqual([])
+  } finally {
+    release.resolve()
+  }
+})
+
+test.each([false, true])("R-03: missing recovered child stops syncing but preserves its running shell (shell=%j)", async (shell) => {
+  const sessionID = "evicted-child"
+  const release = Promise.withResolvers<void>()
+  const barriers = new Map<string, () => void>()
+  let connections = 0
+  await using harness = await setup(async () => json({
+    data: ++connections === 1 ? { [sessionID]: { type: "running" } } : {},
+  }), {
+    reconciledShell(id) { barriers.get(id)?.() },
+    status() {},
+  })
+  const reconnect = async (marker: string) => {
+    const done = new Promise<void>((resolve) => barriers.set(marker, resolve))
+    await harness.send(mark(marker))
+    await harness.reconnect()
+    if (marker === "deleted") release.resolve()
+    await done
+  }
+  let reads = 0
+  harness.snapshots.set(`/api/session/${sessionID}`, async () => {
+    reads++
+    await release.promise
+    return json({ _tag: "SessionNotFoundError", sessionID, message: "Session not found" }, { status: 404 })
+  })
+  try {
+    await harness.send({
+      id: "create", created: 1, type: "session.created", durable: durable(sessionID),
+      data: { sessionID, parentID: "root", projectID: "proj_test", location: { directory }, slug: "cold", version: "1" },
+    }, harness.lifecycle("succeeded", sessionID))
+    expect(harness.requests().map((log) => log.type)).toEqual(["subagent_done"])
+    await reconnect("active")
+    expect(harness.data.session.get(sessionID)).toBeUndefined()
+    expect(harness.data.session.missing(sessionID)).toBe(false)
+    expect(harness.data.session.status(sessionID)).toBe("running")
+    await harness.send(harness.lifecycle("started"), harness.lifecycle("succeeded"))
+    expect(harness.requests()).toHaveLength(1)
+    if (shell) {
+      const orphan = mark("orphan", sessionID)
+      await harness.send(orphan)
+      harness.snapshots.set("/api/shell", async () => json({
+        location: { directory, project: { id: "proj_test", directory, canonical: directory } },
+        data: [orphan.data.info],
+      }))
+    }
+    // Miss the deletion event. Join the in-flight read before reconnect invalidates it.
+    const lookup = harness.data.session.sync(sessionID).catch((error: unknown) => error)
+    await reconnect("deleted")
+    expect(await lookup).toMatchObject({ _tag: "SessionNotFoundError", sessionID })
+    expect(harness.data.session.missing(sessionID)).toBe(true)
+    const before = reads
+    await harness.send(harness.lifecycle("started"), harness.lifecycle("succeeded"))
+    expect(harness.requests().map((log) => log.type)).toEqual(shell ? ["subagent_done"] : ["subagent_done", "done"])
+    await reconnect("again")
+    expect(reads).toBe(before)
+    if (shell) {
+      expect(harness.data.shell.get("orphan")?.status).toBe("running")
+      await harness.send(harness.lifecycle("started"), harness.lifecycle("succeeded"))
+      expect(harness.requests()).toHaveLength(1)
+      await harness.send({ id: "exit", created: 0, type: "shell.exited", data: { id: "orphan", status: "exited", exit: 0 } })
+      expect(harness.requests()).toHaveLength(1)
+      await harness.send(harness.lifecycle("started"), harness.lifecycle("succeeded"))
+    }
+    await harness.send(harness.lifecycle("succeeded"))
+    expect(harness.requests().map((log) => log.type)).toEqual(["subagent_done", "done"])
+  } finally {
+    release.resolve()
+  }
+})
 
 test("TC-001/007: actual synthetic admission and delivery only allow a fresh main success", async () => {
   await using harness = await setup()

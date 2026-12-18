@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import Notifications from "../../../../src/feature-plugins/system/notifications"
-import type { OpenCodeEvent, PermissionAsked } from "@opencode/client"
+import type { OpenCodeEvent, PermissionAsked, SessionInfo } from "@opencode/client"
 import type { AttentionNotifyOptions, Context, Route, ToastOptions } from "@opencode/plugin/tui/context"
 import { createTuiAttention, scopeTuiAttention } from "../../../../src/attention"
 import type { LogTags } from "../../../../src/context/log"
 
-type Session = { id: string; title?: string; parentID?: string }
+type Session = Pick<SessionInfo, "id" | "title" | "parentID" | "metadata"> & { time?: { archived: number } }
 
 async function setup(
   route: Route = { type: "session", sessionID: "session" },
@@ -150,17 +150,17 @@ async function setup(
     requests,
     logs,
     data: context.data,
+    sessions,
     setPending(sessionID: string, ids: string[]) {
       pending.set(sessionID, ids.map((id) => ({ id })))
     },
     toasts,
     emit(event: OpenCodeEvent) {
       if (event.type === "session.created") {
-        sessions[event.data.sessionID] = session(
-          event.data.sessionID,
-          sessions[event.data.sessionID]?.title,
-          event.data.parentID,
-        )
+        sessions[event.data.sessionID] = {
+          ...session(event.data.sessionID, sessions[event.data.sessionID]?.title, event.data.parentID),
+          metadata: event.data.metadata,
+        }
       }
       if (event.type === "session.deleted") delete sessions[event.data.sessionID]
       if (event.type === "shell.created") {
@@ -293,7 +293,7 @@ function executionFailed(id: string, sessionID = "session"): OpenCodeEvent {
   }
 }
 
-function sessionCreated(id: string, parentID: string): OpenCodeEvent {
+function sessionCreated(id: string, parentID?: string, metadata?: SessionInfo["metadata"]): OpenCodeEvent {
   return {
     id,
     created: 0,
@@ -304,6 +304,7 @@ function sessionCreated(id: string, parentID: string): OpenCodeEvent {
       projectID: "project",
       location: { directory: "/tmp/project" },
       parentID,
+      metadata,
       slug: id,
       version: "1",
     },
@@ -527,6 +528,139 @@ describe("internal notifications TUI plugin", () => {
     ])
   })
 
+  test("suppresses only maintenance completion and records a content-free diagnostic", async () => {
+    const harness = await setup({ type: "home" }, {}, [], true, {}, false, true)
+    harness.sessions.session.metadata = { homeMemoryMaintenance: true, secret: "private metadata" }
+    harness.emit(executionSucceeded("maintenance"))
+    harness.emit(executionSucceeded("duplicate"))
+    expect(harness.logs.filter((log) => log.phase === "request")).toHaveLength(0)
+    expect(harness.logs.filter((log) => log.phase === "suppressed").map((log) => log.suppressionReason))
+      .toEqual(["home_memory_maintenance", "duplicate_terminal"])
+    expect(JSON.stringify(harness.logs)).not.toContain("private metadata")
+    harness.emit({ id: "permission", created: 0, type: "permission.asked", data: permission("request") })
+    await settle()
+    harness.emit(executionStarted("retry"))
+    harness.emit(executionFailed("error"))
+    expect(harness.logs.filter((log) => log.phase === "request").map((log) => log.type))
+      .toEqual(["permission", "error"])
+    await harness.dispose()
+  })
+
+  test.each([false, "true", 1, null])("still notifies an archived namesake with marker %j", async (marker) => {
+    const harness = await setup()
+    harness.sessions.session = {
+      id: "session",
+      title: "Memory maintenance",
+      time: { archived: 123 },
+      metadata: { homeMemoryMaintenance: marker },
+    }
+    harness.emit(executionSucceeded("done"))
+    expect(harness.notifications).toEqual([
+      {
+        title: "Memory maintenance",
+        message: "Session done",
+        notification: { when: "blurred" },
+        sound: { name: "done", when: "always" },
+      },
+    ])
+    expect(harness.sessionSyncs).toEqual([])
+  })
+
+  test("uses creation metadata before hydration without delaying an ordinary completion", async () => {
+    const harness = await setup({ type: "home" }, {}, ["maintenance", "ordinary", "child"])
+    harness.emit(sessionCreated("maintenance", undefined, { homeMemoryMaintenance: true }))
+    harness.emit(executionStarted("started", "maintenance"))
+    harness.emit(sessionCreated("child", "session", { homeMemoryMaintenance: true }))
+    harness.emit(executionSucceeded("child-done", "child"))
+    harness.emit(sessionCreated("ordinary"))
+    harness.emit(executionSucceeded("maintenance-done", "maintenance"))
+    harness.emit(executionSucceeded("ordinary-done", "ordinary"))
+    harness.emit({
+      id: "update",
+      created: 0,
+      type: "session.metadata.updated",
+      durable: durable("ordinary"),
+      data: { sessionID: "ordinary", metadata: { homeMemoryMaintenance: true } },
+    })
+    harness.emit(executionStarted("updated", "ordinary"))
+    harness.emit(executionSucceeded("updated-done", "ordinary"))
+    harness.revealSession("maintenance")
+    harness.emit(executionSucceeded("duplicate", "maintenance"))
+    expect(harness.requests.map((request) => request.diagnostic?.eventID)).toEqual(["ordinary-done"])
+    expect(harness.sessionSyncs).toEqual([])
+  })
+
+  test.each([true, false])("resolves identity once after a missed creation (maintenance=%j)", async (maintenance) => {
+    const harness = await setup({ type: "home" }, {}, ["session"], true, {}, true)
+    harness.sessions.session.metadata = { homeMemoryMaintenance: maintenance }
+    harness.emit(executionSucceeded("cold"))
+    harness.emit(shellExited("unrelated"))
+    harness.emit(executionSucceeded("duplicate"))
+    expect(harness.requests).toEqual([])
+    expect(harness.sessionSyncs).toEqual([{ sessionID: "session" }])
+    harness.revealSession("session")
+    harness.releaseReconnect()
+    await settle()
+    harness.emit(executionSucceeded("duplicate-after-sync"))
+    expect(harness.requests.map((request) => request.diagnostic?.eventID)).toEqual(maintenance ? [] : ["cold"])
+  })
+
+  test("does not guess when the missing session cannot be loaded", async () => {
+    const harness = await setup({ type: "home" }, {}, ["session"], true, {}, false, true)
+    harness.data.session.sync = async () => {
+      throw new Error("private reason")
+    }
+    harness.emit(executionSucceeded("missing"))
+    await settle()
+    expect(harness.logs.map((log) => log.suppressionReason)).toEqual(["session_unavailable"])
+    expect(JSON.stringify(harness.logs)).not.toContain("private reason")
+    await harness.dispose()
+  })
+
+  test.each(["restart", "running", "delete", "reconnect", "dispose", "shell", "pending"])(
+    "does not release cold success after %s during the lookup",
+    async (change) => {
+      const harness = await setup({ type: "home" }, {}, ["session"], true, {}, true)
+      const old = executionSucceeded("old")
+      harness.emit(old)
+      expect(harness.sessionSyncs).toHaveLength(1)
+      if (change === "restart") {
+        harness.emit(executionStarted("new"))
+        harness.emit(executionSucceeded("fresh"))
+      }
+      if (change === "delete") {
+        harness.emit(sessionDeleted("deleted", "session"))
+        harness.emit(sessionCreated("session"))
+      }
+      if (change === "reconnect") {
+        harness.emit({ id: "connected", type: "server.connected", data: {} })
+        harness.emit(old)
+        harness.releaseReconnect()
+        await settle()
+      }
+      if (change === "running") harness.setStatus("session", "running")
+      if (change === "dispose") await harness.dispose()
+      if (change === "shell") harness.emit(shellCreated("shell", "session"))
+      if (change === "pending") harness.setPending("session", ["input"])
+      harness.revealSession("session")
+      harness.releaseReconnect()
+      await settle()
+      expect(harness.requests.map((request) => request.diagnostic?.eventID)).toEqual(change === "restart" ? ["fresh"] : [])
+    },
+  )
+
+  test("does not revive a cold completion that was already blocked by background work", async () => {
+    const harness = await setup({ type: "home" }, {}, ["session"], true, {}, true)
+    harness.emit(shellCreated("shell", "session"))
+    harness.emit(executionSucceeded("paused"))
+    harness.emit(shellExited("shell"))
+    harness.revealSession("session")
+    harness.releaseReconnect()
+    await settle()
+    harness.emit(executionSucceeded("duplicate"))
+    expect(harness.requests).toEqual([])
+  })
+
   test("uses sound-only notifications and subagent_done sound for subagent sessions", async () => {
     const harness = await setup()
 
@@ -674,6 +808,74 @@ describe("internal notifications TUI plugin", () => {
     harness.releaseReconnect()
     await settle()
     expect(harness.notifications).toEqual([])
+  })
+
+  test("a second connection expires queued success but preserves failures, input and replay barriers", async () => {
+    const harness = await setup({ type: "home" }, {}, [], true, {}, true)
+    harness.emit({ id: "first", type: "server.connected", data: {} })
+    harness.emit(executionStarted("old-start"))
+    const old = executionSucceeded("old")
+    harness.emit(old)
+    const failed = executionFailed("failed", "abort")
+    harness.emit(failed)
+    harness.emit({ id: "ask", created: 0, type: "permission.asked", data: permission("request") })
+    harness.emit({ id: "second", type: "server.connected", data: {} })
+    harness.emit(old)
+    harness.emit({ id: "question", created: 0, type: "form.created", data: { form: form("form") } })
+    await settle()
+    const requests = () => harness.requests.map((item) => item.diagnostic?.eventID)
+    expect(requests()).toEqual(["ask", "question"])
+    harness.releaseReconnect()
+    await settle()
+    expect(requests()).toEqual(["ask", "question", "failed"])
+    harness.emit(old)
+    harness.emit(failed)
+    harness.emit(executionSucceeded("duplicate"))
+    expect(requests()).toEqual(["ask", "question", "failed"])
+    expect(harness.toasts).toHaveLength(1)
+    harness.emit(executionStarted("new-start"))
+    harness.emit(old)
+    harness.emit(executionSucceeded("new"))
+    harness.emit(executionSucceeded("new-duplicate"))
+    expect(requests()).toEqual(["ask", "question", "failed", "new"])
+  })
+
+  test("a superseded cold success stays stale when a later connection replays it after hydration", async () => {
+    const harness = await setup({ type: "home" }, {}, ["session"], true, {}, true)
+    harness.emit({ id: "first", type: "server.connected", data: {} })
+    const old = executionSucceeded("cold")
+    harness.emit(old)
+    harness.emit({ id: "second", type: "server.connected", data: {} })
+    harness.releaseReconnect()
+    await settle()
+    harness.emit(shellExited("unrelated"))
+    harness.revealSession("session")
+    harness.emit({ ...old })
+    harness.emit(executionStarted("new-start"))
+    harness.emit(executionSucceeded("fresh"))
+    expect(harness.requests.map((request) => request.diagnostic?.eventID)).toEqual(["fresh"])
+  })
+
+  test.each([
+    { outcome: "succeeded", started: true },
+    { outcome: "failed", started: true },
+    { outcome: "succeeded", started: false },
+    { outcome: "failed", started: false },
+  ])("only the new connection's queued execution may notify (%j)", async ({ outcome, started }) => {
+    const harness = await setup({ type: "home" }, {}, [], true, {}, true)
+    harness.emit({ id: "first", type: "server.connected", data: {} })
+    const old = executionSucceeded("old")
+    harness.emit(old)
+    harness.emit({ id: "second", type: "server.connected", data: {} })
+    if (started) harness.emit(executionStarted("new-start"))
+    const fresh = outcome === "succeeded" ? executionSucceeded("new") : executionFailed("new")
+    harness.emit(fresh)
+    harness.releaseReconnect()
+    await settle()
+    harness.emit(old)
+    harness.emit(fresh)
+    expect(harness.requests.map((request) => request.diagnostic?.eventID)).toEqual(["new"])
+    expect(harness.toasts).toHaveLength(outcome === "failed" ? 1 : 0)
   })
 
   test("queues every execution lifecycle event across reconnect and defers the parent behind its child", async () => {

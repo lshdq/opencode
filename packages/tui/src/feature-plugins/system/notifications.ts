@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/tui"
-import type { LocationRef, OpenCodeEvent, SessionInfo } from "@opencode/client"
+import type { LocationRef, OpenCodeEvent, SessionExecutionSucceeded, SessionInfo } from "@opencode/client"
 import type { AttentionSoundName } from "@opencode/plugin/tui/context"
 import { suppressTuiAttention } from "../../attention"
 import { createComputed, createRoot, untrack } from "solid-js"
@@ -49,18 +49,37 @@ function notify(
 export default Plugin.define({
   id: "opencode.notifications",
   setup(context) {
+    // The host exposes activity and confirmed eviction before a session GET
+    // completes. Older plugin contexts only expose the loaded session list.
+    const projection: typeof context.data.session & {
+      active?(): string[]
+      missing?(sessionID: string): boolean
+    } = context.data.session
     const meta = { disposed: false }
     const errored = new Set<string>()
     const terminal = new Set<string>()
     const deferred = new Set<string>()
     const active = new Set<string>()
     const parents = new Map<string, string | undefined>()
+    const unhydratedMaintenance = new Map<string, boolean>()
+    const resolving = new Map<string, SessionExecutionSucceeded>()
+    const cancelledLookups = new Set<string>()
     const shells = new Map<string, { ownerSessionID: string; ancestors: Set<string>; location: LocationRef }>()
     const deleted = new Set<string>()
     const pendingLifecycleEvents: LifecycleEvent[] = []
+    const supersededSuccesses = new WeakSet<LifecycleEvent>()
     const latestLifecycle = new Map<string, number>()
     let pendingLifecycleOverflowed = false
-    const rememberDeleted = (sessionID: string) => {
+    const missing = (sessionID: string) => deleted.has(sessionID) || projection.missing?.(sessionID)
+    const retire = (sessionID: string) => {
+      unhydratedMaintenance.delete(sessionID)
+      resolving.delete(sessionID)
+      cancelledLookups.delete(sessionID)
+      errored.delete(sessionID)
+      terminal.delete(sessionID)
+      active.delete(sessionID)
+      deferred.delete(sessionID)
+      latestLifecycle.delete(sessionID)
       deleted.add(sessionID)
       if (deleted.size <= 256) return
       const oldest = deleted.values().next().value
@@ -87,8 +106,11 @@ export default Plugin.define({
       if (reconnect) reconcileShells()
 
       for (const session of sessions) {
+        unhydratedMaintenance.delete(session.id)
+        cancelledLookups.delete(session.id)
         if (deleted.has(session.id)) continue
         if (context.data.session.status(session.id) === "running") {
+          resolving.delete(session.id)
           terminal.delete(session.id)
           deferred.delete(session.id)
           active.add(session.id)
@@ -102,6 +124,13 @@ export default Plugin.define({
       }
 
       const retained = new Set([...active, ...deferred])
+      // A missed deletion can evict the session from list() while leaving
+      // local activity behind. Orphan shells still need the parent chain.
+      for (const sessionID of retained) {
+        if (!missing(sessionID)) continue
+        retire(sessionID)
+        retained.delete(sessionID)
+      }
       for (const shell of shells.values()) {
         retained.add(shell.ownerSessionID)
         shell.ancestors.forEach((ancestorID) => retained.add(ancestorID))
@@ -130,14 +159,15 @@ export default Plugin.define({
       refreshShellAncestors()
 
       for (const parentID of parents.keys()) {
-        if (!retained.has(parentID)) parents.delete(parentID)
+        if (!retained.has(parentID) && !unhydratedMaintenance.has(parentID)) parents.delete(parentID)
       }
 
       // A terminal marker is only useful while its session is still in the
-      // current data set, active, or deferred. Do not use a fixed-size FIFO:
+      // current data set, awaiting hydration, active, or deferred. Do not use a fixed-size FIFO:
       // that could evict a marker for a live session and turn a duplicate
       // terminal event into another notification.
       for (const sessionID of terminal) {
+        if (unhydratedMaintenance.has(sessionID) || resolving.has(sessionID) || cancelledLookups.has(sessionID)) continue
         if (!loaded.has(sessionID) && !active.has(sessionID) && !deferred.has(sessionID)) {
           terminal.delete(sessionID)
           latestLifecycle.delete(sessionID)
@@ -205,8 +235,8 @@ export default Plugin.define({
       (active.has(sessionID) || context.data.session.status(sessionID) === "running")
 
     const hasRunningDescendant = (sessionID: string) => {
-      synchronize()
       const candidates = new Set(context.data.session.family(sessionID))
+      candidates.add(sessionID)
       for (const session of context.data.session.list()) candidates.add(session.id)
       for (const activeSessionID of active) candidates.add(activeSessionID)
       if ([...candidates].some(
@@ -280,7 +310,9 @@ export default Plugin.define({
           )
           const existing = pendingLifecycleEvents.findIndex(
             (pending, index) =>
-              index > latestStarted && pending.data.sessionID === event.data.sessionID && pending.type === event.type,
+              index > latestStarted &&
+              pending.data.sessionID === event.data.sessionID &&
+              (pending.type === event.type || supersededSuccesses.has(pending)),
           )
           if (existing >= 0) {
             const previous = pendingLifecycleEvents[existing]
@@ -326,7 +358,18 @@ export default Plugin.define({
     }
 
     const reconnect = () => {
-      if (reconnecting) return reconnecting
+      if (reconnecting) {
+        // Keep the queued lifecycle and replay ordering, but a second gap
+        // may have hidden a new start. Only newer terminals may replace it.
+        for (const event of pendingLifecycleEvents) {
+          if (event.type === "session.execution.succeeded") supersededSuccesses.add(event)
+        }
+        return reconnecting
+      }
+      // Keep a replay barrier, not a deferred sync candidate: a cancelled
+      // lookup may already be returning SessionNotFound for an evicted ID.
+      for (const sessionID of resolving.keys()) resolved(cancelledLookups, sessionID)
+      resolving.clear()
 
       const locations = new Map<string, LocationRef>()
       const addLocation = (location: LocationRef) => {
@@ -352,7 +395,13 @@ export default Plugin.define({
       for (const shell of shells.values()) addSessionSyncCandidate(shell.ownerSessionID)
 
       for (const location of locations.values()) context.data.shell.invalidate(location)
-      for (const sessionID of sessionIDs) context.data.session.invalidate(sessionID)
+      for (const sessionID of sessionIDs) {
+        if (missing(sessionID)) {
+          sessionIDs.delete(sessionID)
+          continue
+        }
+        context.data.session.invalidate(sessionID)
+      }
 
       reconnecting = Promise.allSettled([
         ...[...locations.values()].map((location) => context.data.shell.sync(location)),
@@ -375,6 +424,8 @@ export default Plugin.define({
     }
 
     const started = (sessionID: string) => {
+      resolving.delete(sessionID)
+      cancelledLookups.delete(sessionID)
       errored.delete(sessionID)
       terminal.delete(sessionID)
       deferred.delete(sessionID)
@@ -401,7 +452,6 @@ export default Plugin.define({
         suppress(event, "session_running", sessionID)
         return
       }
-      const subagent = parentID(sessionID) !== undefined
       terminal.add(sessionID)
       active.delete(sessionID)
       const erroredSession = errored.delete(sessionID)
@@ -410,16 +460,25 @@ export default Plugin.define({
         suppress(event, event.type === "session.execution.interrupted" ? "execution_interrupted" : "execution_failed", sessionID)
         return
       }
+      complete(event)
+    }
+
+    const complete = (event: SessionExecutionSucceeded, synced = false) => {
+      const sessionID = event.data.sessionID
+      const session = context.data.session.get(sessionID)
+      const maintenance = session ? session.metadata?.homeMemoryMaintenance === true : unhydratedMaintenance.get(sessionID)
+      const subagent = parentID(sessionID) !== undefined
+      const sound = subagent ? "subagent_done" : "done"
+      if (supersededSuccesses.has(event)) {
+        if (maintenance === undefined) resolved(cancelledLookups, sessionID)
+        return suppress(event, "reconnect_superseded", sessionID, sound)
+      }
+      if (maintenance) return suppress(event, "home_memory_maintenance", sessionID, sound)
       if (context.data.session.pending.list(sessionID).length) {
         deferred.add(sessionID)
-        suppress(event, "pending_input", sessionID, subagent ? "subagent_done" : "done")
-        return
+        return suppress(event, "pending_input", sessionID, sound)
       }
-      if (subagent) {
-        notify(context, event, sessionID, "Session done", "subagent_done", undefined, true)
-        return
-      }
-      if (hasRunningDescendant(sessionID)) {
+      if (!subagent && hasRunningDescendant(sessionID)) {
         // This execution paused behind background work. Its success is obsolete:
         // completion delivery will wake the parent and only that new execution
         // may notify. Shell exit, child termination and reconnect never release it.
@@ -427,7 +486,22 @@ export default Plugin.define({
         suppress(event, "background_work", sessionID)
         return
       }
-      notify(context, event, sessionID, "Session done", "done", undefined, false)
+      if (maintenance !== undefined) return notify(context, event, sessionID, "Session done", sound, undefined, subagent)
+
+      // A late attachment can miss session.created. Only resolve otherwise
+      // eligible successes, then check the live blockers again before notifying.
+      if (synced || !context.data.session.sync) return suppress(event, "session_unavailable", sessionID)
+      resolving.set(sessionID, event)
+      void context.data.session
+        .sync(sessionID)
+        .catch(() => undefined)
+        .then(() => {
+          if (resolving.get(sessionID) !== event) return
+          synchronize()
+          resolving.delete(sessionID)
+          if (context.data.session.status(sessionID) === "running") return suppress(event, "session_running", sessionID)
+          complete(event, true)
+        })
     }
 
     const dispose = [
@@ -489,17 +563,26 @@ export default Plugin.define({
         // it after the session is no longer active or deferred.
         synchronize()
         parents.set(sessionID, event.data.parentID)
+        if (!context.data.session.get(sessionID)) {
+          // Keep only a bounded classification hint; a miss falls back to sync.
+          unhydratedMaintenance.set(sessionID, event.data.metadata?.homeMemoryMaintenance === true)
+          if (unhydratedMaintenance.size > 256) {
+            const oldest = unhydratedMaintenance.keys().next().value
+            if (oldest !== undefined) unhydratedMaintenance.delete(oldest)
+          }
+        }
         refreshShellAncestors()
+      }),
+      context.data.on("session.metadata.updated", (event) => {
+        const sessionID = event.data.sessionID
+        if (unhydratedMaintenance.has(sessionID)) {
+          unhydratedMaintenance.set(sessionID, event.data.metadata.homeMemoryMaintenance === true)
+        }
       }),
       context.data.on("session.deleted", (event) => {
         const sessionID = event.data.sessionID
         synchronize()
-        rememberDeleted(sessionID)
-        errored.delete(sessionID)
-        terminal.delete(sessionID)
-        active.delete(sessionID)
-        deferred.delete(sessionID)
-        latestLifecycle.delete(sessionID)
+        retire(sessionID)
         synchronize()
       }),
       context.data.on("session.execution.started", (event) => handleLifecycleEvent(event)),
@@ -533,13 +616,16 @@ export default Plugin.define({
 
     const stopObservingActivity = createRoot((dispose) => {
       createComputed(() => {
-        const running = context.data.session.list().filter((session) => context.data.session.status(session.id) === "running")
+        const running = new Set(projection.active?.().filter((id) => terminal.has(id)))
+        for (const session of projection.list()) {
+          if (projection.status(session.id) === "running") running.add(session.id)
+        }
         // Reconnect's active HTTP read can finish after our session/shell barrier.
         // Consume running synchronously, before a terminal projection turns it
         // idle again. This only resets execution markers; it never releases done.
         untrack(() => {
-          for (const session of running) {
-            if (!deleted.has(session.id) && !active.has(session.id)) started(session.id)
+          for (const sessionID of running) {
+            if (!deleted.has(sessionID) && !active.has(sessionID)) started(sessionID)
           }
         })
       })
@@ -550,6 +636,7 @@ export default Plugin.define({
 
     return () => {
       meta.disposed = true
+      resolving.clear()
       stopObservingActivity()
       pendingLifecycleEvents.length = 0
       pendingLifecycleOverflowed = false
