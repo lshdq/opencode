@@ -30,8 +30,6 @@ Host my-server
 
 每个配置只填写 SSH 别名 `ssh` 和 C 上的转发端口 `port`。同一实例的所有配置共用该实例启动时读取的 `OPENCODE_REMOTE_PASSWORD`。这是 OpenCode 登录密码，不是 SSH 密码。建议用密码管理器生成长随机密码；使用 Web 或 Desktop 登录时请用可打印 ASCII 字符，客户端的 Basic 编码不支持中文等字符。
 
-**从旧版迁移：** 从所有配置中移除 `password` 字段。保留该字段会收到迁移提示，即使值为空或是环境变量引用也不行。旧的带后缀变量（如 `OPENCODE_REMOTE_PASSWORD_1`）不再用于认证。JSONC 注释用 `//` 或 `/* … */`，不要用 `#`。
-
 在 A 的 PowerShell 7 中以掩码输入密码，然后在同一终端启动独立实例：
 
 ```powershell
