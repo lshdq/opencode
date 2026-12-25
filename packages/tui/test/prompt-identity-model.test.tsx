@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import { createAppFixture } from "./fixture/app"
 import { json } from "./fixture/tui-client"
+import { takeDraft } from "../src/component/prompt/draft-stash"
 
 const directory = "/tmp/opencode/packages/tui"
 const location = {
@@ -8,9 +9,18 @@ const location = {
   project: { id: "project", directory: "/tmp/opencode", canonical: "/tmp/opencode" },
 }
 
-// The session's model is gone from the catalog, as a gateway's discovered models are after signing out.
-async function launch(provider: { id: string; name: string; experimental?: { identity: string } }) {
+afterEach(() => {
+  // A rejected send keeps its draft when the session unmounts.
+  takeDraft("ses_signed_out")
+})
+
+const gateway = { id: "litellm", name: "LiteLLM", experimental: { identity: "acme" } }
+const demo = { id: "demo", name: "Demo" }
+
+// A fork retains its original unavailable selection; resuming must not reselect a signed-out model.
+async function launch(provider: typeof gateway | typeof demo, mode: "resume" | "fork") {
   const prompts: string[] = []
+  const switches: unknown[] = []
   const session = {
     id: "ses_signed_out",
     title: "Signed out",
@@ -24,13 +34,20 @@ async function launch(provider: { id: string; name: string; experimental?: { ide
   }
   const setup = await createAppFixture({
     config: { animations: false },
-    args: { sessionID: session.id },
+    width: 100,
+    height: 30,
+    args: mode === "fork" ? { sessionID: "ses_original", fork: true } : { sessionID: session.id },
     fetch: async (url, request) => {
+      if (url.pathname === "/api/session/ses_original/fork") return json({ data: session })
       if (url.pathname === "/api/agent")
         return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
       if (url.pathname === "/api/provider") return json({ location, data: [provider] })
       if (url.pathname === "/api/model") return json({ location, data: [] })
       if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
+      if (url.pathname === `/api/session/${session.id}/model`) {
+        switches.push(await request.json())
+        return new Response(null, { status: 204 })
+      }
       if (url.pathname === `/api/session/${session.id}/prompt` && request.method === "POST") {
         prompts.push(session.id)
         return json({ data: {} })
@@ -40,11 +57,23 @@ async function launch(provider: { id: string; name: string; experimental?: { ide
       return undefined
     },
   })
-  return { setup, prompts }
+  return { setup, prompts, switches }
 }
 
+test.each([gateway, demo])("resume with an empty catalog warns instead of sending to $id", async (provider) => {
+  const run = await launch(provider, "resume")
+  await using setup = run.setup
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("Build · No provider selected"))
+  await setup.mockInput.typeText("NO_MODEL")
+  setup.mockInput.pressEnter()
+  await setup.waitForFrame((frame) => frame.includes("Connect an integration to send prompts"))
+  expect(run.switches).toEqual([])
+  expect(run.prompts).toEqual([])
+})
+
 test("sends the prompt when the unavailable model's provider uses an identity, so the server asks for its sign-in", async () => {
-  const run = await launch({ id: "litellm", name: "LiteLLM", experimental: { identity: "acme" } })
+  const run = await launch(gateway, "fork")
   await using setup = run.setup
 
   await setup.ready
@@ -56,7 +85,7 @@ test("sends the prompt when the unavailable model's provider uses an identity, s
 })
 
 test("keeps an unavailable model's prompt when its provider uses no identity", async () => {
-  const run = await launch({ id: "demo", name: "Demo" })
+  const run = await launch(demo, "fork")
   await using setup = run.setup
 
   await setup.ready

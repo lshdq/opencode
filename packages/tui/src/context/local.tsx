@@ -1,7 +1,7 @@
 import { createStore } from "solid-js/store"
 import { dedupeWith } from "effect/Array"
 import { createSimpleContext } from "./helper"
-import { batch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, on, onCleanup, useContext } from "solid-js"
 import { useEvent } from "./event"
 import path from "path"
 import { useTuiPaths } from "./runtime"
@@ -22,14 +22,19 @@ import { useTheme } from "./theme"
 import { useConfig, useNewDesigns } from "../config"
 import { useToast } from "../ui/toast"
 import { useRoute } from "./route"
+import { SessionTabsContext } from "./session-tabs"
 import { useClient } from "./client"
-import { useData } from "./data"
+import { locationKey, useData } from "./data"
 import { usePermission } from "./permission"
 import { useLocation } from "./location"
 import { parse } from "../util/model"
 import type { LocationRef } from "@opencode/client"
 
-export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+export const {
+  use: useLocal,
+  provider: LocalProvider,
+  context: LocalContext,
+} = createSimpleContext({
   name: "Local",
   init: () => {
     const client = useClient()
@@ -39,6 +44,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const theme = useTheme()
     const newDesigns = useNewDesigns()
     const route = useRoute()
+    const tabs = useContext(SessionTabsContext)
     const paths = useTuiPaths()
     const args = useArgs()
     const event = useEvent()
@@ -234,12 +240,15 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       const [selectionState, setSelectionState] = createStore<{
         newSessionModelByLocationAgent: Record<string, ModelPreferenceModel | undefined>
         selectionBySessionAgent: Record<string, Record<string, ModelSelection | undefined> | undefined>
+        resumeBySession: Record<string, { selection?: ModelSelection } | undefined>
       }>({
         newSessionModelByLocationAgent: {},
         selectionBySessionAgent: {},
+        resumeBySession: {},
       })
 
       const repository = createModelPreferenceRepository(path.join(paths.state, "model.json"))
+      const homeEdits = new Map<string, string>()
       const pendingSelectionCommits = new Map<string, { agentID: string; selection: string }>()
       const selectionKey = (value: ModelSelection) =>
         `${modelPreferenceKey(value)}:${normalizeModelVariant(value.variant) ?? "default"}`
@@ -294,20 +303,19 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         }
       })
 
-      const newSessionModel = createMemo(() => {
+      const newSessionSelection = createMemo(() => {
         const a = agent.current()
-        return getFirstValidModel(
+        const model = getFirstValidModel(
           () => a && selectionState.newSessionModelByLocationAgent[locationAgentKey(a.id)],
           () => a?.model && { providerID: a.model.providerID, modelID: a.model.id },
           fallbackModel,
         )
+        return model && preferredSelection(model)
       })
 
       const currentSelection = createMemo<ModelSelection | undefined>(() => {
         if (route.data.type === "session") return sessionSelection(route.data.sessionID)
-        const model = newSessionModel()
-        if (!model) return
-        return preferredSelection(model)
+        return newSessionSelection()
       })
 
       const currentModel = createMemo(() => {
@@ -352,45 +360,49 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         const current = agent.current()
         if (!current) return
         const session = data.session.get(sessionID)
+        const resume = selectionState.resumeBySession[sessionID]
+        if (resume) {
+          // Session metadata, the target catalog and its configured default can arrive in any order.
+          const ref = location.ref ?? data.location.default()
+          if (!session || locationKey(session.location) !== locationKey(ref)) return
+          if (resume.selection && isModelValid(resume.selection)) return supportedSelection(resume.selection)
+          if (data.location.config.list(ref) === undefined && !data.location.config.error(ref)) return
+          return newSessionSelection()
+        }
         const selected =
           selectionState.selectionBySessionAgent[sessionID]?.[current.id] ??
           (!session?.agent || session.agent === current.id ? durableSelection(sessionID) : undefined)
-        if (selected) {
-          const info = models()?.find((item) => item.providerID === selected.providerID && item.id === selected.modelID)
-          return {
-            ...selected,
-            variant:
-              !info || info.variants.some((variant) => variant.id === selected.variant) ? selected.variant : undefined,
-          }
+        return selected ? supportedSelection(selected) : newSessionSelection()
+      }
+
+      function supportedSelection(selected: ModelSelection) {
+        const info = findModel(selected)
+        return {
+          ...selected,
+          variant:
+            !info || info.variants.some((variant) => variant.id === selected.variant) ? selected.variant : undefined,
         }
-        const model = newSessionModel()
-        return model && preferredSelection(model)
       }
 
       function setSessionSelection(sessionID: string, agentID: string, selection: ModelSelection | undefined) {
-        setSelectionState("selectionBySessionAgent", sessionID, {
-          ...selectionState.selectionBySessionAgent[sessionID],
-          [agentID]: selection,
+        batch(() => {
+          setSelectionState("resumeBySession", sessionID, undefined)
+          setSelectionState("selectionBySessionAgent", sessionID, {
+            ...selectionState.selectionBySessionAgent[sessionID],
+            [agentID]: selection,
+          })
         })
       }
 
       function setSessionDraft(sessionID: string, selection: ModelSelection) {
         const current = agent.current()
         if (!current) return
-        const durable = durableSelection(sessionID)
-        const session = data.session.get(sessionID)
-        setSessionSelection(
-          sessionID,
-          current.id,
-          (!session?.agent || session.agent === current.id) &&
-            durable &&
-            selectionKey(durable) === selectionKey(selection)
-            ? undefined
-            : selection,
-        )
+        // An earlier send can be queued before trackSessionCommit runs. Even a return
+        // to the saved value is a new choice until its own commit is acknowledged.
+        setSessionSelection(sessionID, current.id, selection)
       }
 
-      function selectModel(model: ModelPreferenceModel) {
+      function selectModel(model: ModelPreferenceModel, inherited = false) {
         if (route.data.type === "session") {
           const sessionID = route.data.sessionID
           const current = sessionSelection(sessionID)
@@ -404,7 +416,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         }
         const current = agent.current()
         if (!current) return false
-        setSelectionState("newSessionModelByLocationAgent", locationAgentKey(current.id), model)
+        const key = locationAgentKey(current.id)
+        if (inherited) homeEdits.delete(key)
+        else homeEdits.set(key, modelPreferenceKey(model))
+        setSelectionState("newSessionModelByLocationAgent", key, model)
         return true
       }
 
@@ -414,6 +429,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         if (!expected || !durable || data.session.get(sessionID)?.agent !== expected.agentID) return
         if (selectionKey(durable) !== expected.selection) return
         pendingSelectionCommits.delete(sessionID)
+        setSelectionState("resumeBySession", sessionID, undefined)
         // Inactive agents keep their remembered choices after another agent commits.
         if (
           route.data.type !== "session" ||
@@ -432,6 +448,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       onCleanup(
         event.on("session.deleted", (evt) => {
           pendingSelectionCommits.delete(evt.data.sessionID)
+          setSelectionState("resumeBySession", evt.data.sessionID, undefined)
           setSelectionState("selectionBySessionAgent", evt.data.sessionID, undefined)
         }),
       )
@@ -439,6 +456,16 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       return {
         current: currentModel,
         selection: currentSelection,
+        resume(sessionID: string, source: "current" | "startup" = "current") {
+          if (source === "current" && route.data.type === "session" && route.data.sessionID === sessionID) return
+          if (tabs?.visited(sessionID) && selectionState.selectionBySessionAgent[sessionID]) return
+          // Capture before switching locations. A late acknowledgment from a closed tab
+          // must not clear the new resume selection.
+          const selection = source === "current" ? currentSelection() : undefined
+          pendingSelectionCommits.delete(sessionID)
+          setSelectionState("selectionBySessionAgent", sessionID, undefined)
+          setSelectionState("resumeBySession", sessionID, { selection })
+        },
         remember() {
           const current = agent.current()
           const selection = currentSelection()
@@ -457,9 +484,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           },
           agentID: string,
         ) {
+          const model = { providerID: value.providerID, modelID: value.id, variant: value.variant }
+          // Creation already recorded the first choice, so it may never emit a model event.
+          if (route.data.type === "home" && homeEdits.get(locationAgentKey(agentID)) === modelPreferenceKey(model))
+            setSessionSelection(sessionID, agentID, undefined)
           const committed = {
             agentID,
-            selection: selectionKey({ providerID: value.providerID, modelID: value.id, variant: value.variant }),
+            selection: selectionKey(model),
           }
           pendingSelectionCommits.set(sessionID, committed)
           // An unchanged model emits no event; the agent may be the only durable change.
@@ -537,10 +568,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           setPreferences("recent", recentModels(next, preferences.recent))
           void repository.addRecent(next).catch(() => undefined)
         },
-        set(model: { providerID: string; modelID: string }, options?: { recent?: boolean }) {
+        set(model: ModelPreferenceModel, options?: { recent?: boolean; inherited?: boolean }) {
           batch(() => {
             if (!isModelValid(model)) return
-            if (!selectModel(model)) return
+            if (!selectModel(model, options?.inherited)) return
             if (options?.recent) {
               setPreferences("recent", recentModels(model, preferences.recent))
               void repository.addRecent(model).catch(() => undefined)
@@ -575,6 +606,9 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
             if (route.data.type === "session") {
               setSessionDraft(route.data.sessionID, { ...m, variant: normalizeModelVariant(value) })
             }
+            const current = agent.current()
+            if (route.data.type === "home" && current)
+              homeEdits.set(locationAgentKey(current.id), modelPreferenceKey(m))
             setPreferences("variant", modelPreferenceKey(m), value ?? "default")
             void repository.saveVariant(m, value).catch(() => undefined)
           },

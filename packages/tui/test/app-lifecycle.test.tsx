@@ -1322,7 +1322,7 @@ test("new session inherits the active session model", async () => {
     projectID: "project",
     location: { directory: cwd },
     agent: "build",
-    model: { providerID: "provider", id: "session-model" },
+    model: { providerID: "provider", id: "home-model" },
     cost: 0,
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
     time: { created: 0, updated: 0 },
@@ -1340,7 +1340,19 @@ test("new session inherits the active session model", async () => {
       if (url.pathname === "/api/session/dummy/inbox") return json({ data: [] })
       if (url.pathname === "/api/session/dummy/permission") return json({ data: [] })
       if (url.pathname === "/api/agent")
-        return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+        return json({
+          location,
+          data: [
+            { id: "reviewer", mode: "primary", hidden: false, permissions: [] },
+            {
+              id: "build",
+              mode: "primary",
+              hidden: false,
+              permissions: [],
+              model: { providerID: "provider", id: "session-model" },
+            },
+          ],
+        })
       if (url.pathname === "/api/provider") return json({ location, data: [{ id: "provider", name: "Provider" }] })
       if (url.pathname === "/api/model")
         return json({
@@ -1353,13 +1365,11 @@ test("new session inherits the active session model", async () => {
     },
   })
 
-  await setup.waitForFrame((frame) => frame.includes("Session Model"))
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("Build · Session Model"))
   await setup.mockInput.typeText("/new")
   setup.mockInput.pressEnter()
-  await Bun.sleep(50)
-  await setup.renderOnce()
-  const frame = setup.captureCharFrame()
-  expect(frame).toContain("Session Model")
+  await setup.waitForFrame((frame) => frame.includes("Reviewer · Session Model"))
 })
 
 async function launchNewSessionFixture(

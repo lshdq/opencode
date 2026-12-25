@@ -1,4 +1,4 @@
-import { batch, createEffect, createMemo, createResource, createSignal, onCleanup, Show } from "solid-js"
+import { batch, createEffect, createMemo, createResource, createSignal, onCleanup, Show, useContext } from "solid-js"
 import type { OpenCodeEvent, SessionInfo } from "@opencode/client"
 import path from "path"
 import { useTerminalDimensions } from "../util/terminal-dimensions"
@@ -9,6 +9,7 @@ import { useRoute } from "../context/route"
 import { useData } from "../context/data"
 import { useClient } from "../context/client"
 import { useLocation } from "../context/location"
+import { LocalContext } from "../context/local"
 import { useSessionTabs } from "../context/session-tabs"
 import { useTheme } from "../context/theme"
 import { Keymap } from "../context/keymap"
@@ -42,6 +43,7 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
   const data = useData()
   const client = useClient()
   const location = useLocation()
+  const local = useContext(LocalContext)
   const sessionTabs = useSessionTabs()
   const toast = useToast()
   const theme = useTheme().surface("dialog")
@@ -223,7 +225,10 @@ export function DialogOpen(props: { sessions: SessionInfo[]; onLoad: (sessions: 
         value: { type: "session", sessionID: session.id } as OpenTarget,
         category: "Sessions",
         footer: `${label ? `${Locale.truncate(label, 30)} · ` : ""}${timeAgo(session.time.updated)}`,
-        onSelect: () => location.set(session.location),
+        onSelect: () => {
+          local?.model.resume(session.id)
+          location.set(session.location)
+        },
         gutter: sessionStatusGutter(
           theme,
           state,

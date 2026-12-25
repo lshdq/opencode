@@ -283,6 +283,7 @@ export function DialogSessionList() {
       onMove={() => setToDelete(undefined)}
       onSelect={(option) => {
         const selected = sessionMap().get(option.value)
+        local.model.resume(option.value)
         if (selected) activeLocation.set(selected.location)
         route.navigate({ type: "session", sessionID: option.value })
         dialog.clear()

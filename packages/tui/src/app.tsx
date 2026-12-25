@@ -658,6 +658,7 @@ function App(props: { remote?: RemoteControl }) {
   const [resolving, setResolving] = createSignal(Boolean(args.sessionID ? args.fork : shouldContinue))
   const finishStartup = (sessionID?: string) => {
     batch(() => {
+      if (sessionID && !args.fork) local.model.resume(sessionID, "startup")
       route.navigate(
         sessionID
           ? { type: "session", sessionID, prompt: startupPrompt }
@@ -738,15 +739,10 @@ function App(props: { remote?: RemoteControl }) {
             duration: 3000,
           })
         }
-        if (providerID && modelID) local.model.set({ providerID, modelID }, { recent: true })
+        if (providerID && modelID) local.model.set({ providerID, modelID }, { recent: true, inherited: true })
       }
-      if (args.sessionID && !args.fork) {
-        route.navigate({
-          type: "session",
-          sessionID: args.sessionID,
-          prompt: startupPrompt,
-        })
-      }
+      if (args.sessionID && !args.fork) return finishStartup(args.sessionID)
+      if (route.data.type === "session") local.model.resume(route.data.sessionID, "startup")
     })
   })
 
@@ -869,7 +865,7 @@ function App(props: { remote?: RemoteControl }) {
             type: "home",
             location: target,
           })
-          if (model) local.model.set(model)
+          if (model) local.model.set(model, { inherited: true })
           dialog.clear()
         },
       },
@@ -896,7 +892,7 @@ function App(props: { remote?: RemoteControl }) {
             type: "home",
             location: target,
           })
-          if (model) local.model.set(model)
+          if (model) local.model.set(model, { inherited: true })
           dialog.clear()
         },
       },

@@ -4,7 +4,7 @@ import { json } from "./fixture/tui-client"
 import type { TuiInput } from "../src/app"
 import { takeDraft } from "../src/component/prompt/draft-stash"
 
-type SessionInput = { id?: string; location?: { directory: string } }
+type SessionInput = { id?: string; location?: { directory: string }; model?: { providerID: string; id: string } }
 
 const location = {
   directory: "/tmp/opencode/packages/tui",
@@ -22,20 +22,32 @@ function sessionInfo(record: SessionInput) {
   }
 }
 
-async function launch(args: TuiInput["args"]) {
+async function launch(args: TuiInput["args"], catalog?: () => Response | Promise<Response>) {
   // Other app tests can leave a home draft in the process-wide stash, which a later home view would restore.
   takeDraft(undefined)
-  const sessions: SessionInput[] = [{ id: "ses_resume" }]
+  const sessions: SessionInput[] = [{ id: "ses_resume", model: { providerID: "demo", id: "history" } }]
+  const switches: unknown[] = []
   const prompts: { sessionID: string; text: string }[] = []
   const setup = await createAppFixture({
     args,
+    width: 100,
+    height: 30,
     config: { animations: false, keybinds: { "session.new": "f6" } },
     fetch: async (url, request) => {
       if (url.pathname === "/api/agent")
         return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
       if (url.pathname === "/api/provider") return json({ location, data: [{ id: "demo", name: "Demo" }] })
+      if (url.pathname === "/api/config")
+        return json([{ type: "document", info: { model: { providerID: "demo", model: "model", variant: "high" } } }])
+      if (url.pathname === "/api/model" && catalog) return catalog()
       if (url.pathname === "/api/model")
-        return json({ location, data: [{ id: "model", providerID: "demo", name: "Demo Model", variants: [] }] })
+        return json({
+          location,
+          data: [
+            { id: "history", providerID: "demo", name: "History", variants: [] },
+            { id: "model", providerID: "demo", name: "Demo Model", variants: [{ id: "high" }] },
+          ],
+        })
       if (url.pathname === "/api/session" && request.method === "GET")
         return json({ data: sessions.map(sessionInfo), cursor: {} })
       if (url.pathname === "/api/session" && request.method === "POST") {
@@ -50,6 +62,7 @@ async function launch(args: TuiInput["args"]) {
       }
       if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
         return json({ data: [], cursor: {} })
+      if (url.pathname === "/api/session/ses_resume/model") switches.push(await request.json())
       if (/^\/api\/session\/[^/]+\/(agent|model)$/.test(url.pathname)) return new Response(null, { status: 204 })
       if (/^\/api\/session\/[^/]+$/.test(url.pathname)) {
         const record = sessions.find((item) => item.id === url.pathname.split("/")[3])
@@ -59,8 +72,63 @@ async function launch(args: TuiInput["args"]) {
       return undefined
     },
   })
-  return { setup, prompts }
+  return { setup, prompts, switches }
 }
+
+test("a --session startup prompt waits for the catalog when the saved model has gone offline", async () => {
+  const release = Promise.withResolvers<void>()
+  const run = await launch({ sessionID: "ses_resume", prompt: "WAIT_FOR_CATALOG" }, async () => {
+    await release.promise
+    return json({
+      location,
+      data: [{ id: "model", providerID: "demo", name: "Demo Model", variants: [{ id: "high" }] }],
+    })
+  })
+  await using setup = run.setup
+  try {
+    await setup.ready
+    await setup.waitForFrame((frame) => frame.includes("WAIT_FOR_CATALOG"))
+    expect(run.switches).toEqual([])
+    expect(run.prompts).toEqual([])
+  } finally {
+    release.resolve()
+  }
+  await setup.waitForFrame((frame) => frame.includes("Demo Model") && frame.includes("high"))
+  await setup.waitFor(() => run.prompts.length > 0)
+  expect(run.switches).toEqual([{ model: { providerID: "demo", id: "model", variant: "high" } }])
+  expect(run.prompts).toEqual([{ sessionID: "ses_resume", text: "WAIT_FOR_CATALOG" }])
+})
+
+test("OPENCODE_ROUTE opens a saved session without writing until the first prompt", async () => {
+  const previous = process.env.OPENCODE_ROUTE
+  const story = process.env.OPENCODE_STORY
+  process.env.OPENCODE_ROUTE = JSON.stringify({ type: "session", sessionID: "ses_resume" })
+  delete process.env.OPENCODE_STORY
+  const run = await launch({}).finally(() => {
+    if (previous === undefined) delete process.env.OPENCODE_ROUTE
+    else process.env.OPENCODE_ROUTE = previous
+    if (story !== undefined) process.env.OPENCODE_STORY = story
+  })
+  await using setup = run.setup
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("Demo Model Demo · high"))
+  expect(run.switches).toEqual([])
+  expect(run.prompts).toEqual([])
+  await setup.mockInput.typeText("ROUTE_FIRST")
+  setup.mockInput.pressEnter()
+  await setup.waitFor(() => run.prompts.length > 0)
+  expect(run.switches).toEqual([{ model: { providerID: "demo", id: "model", variant: "high" } }])
+  expect(run.prompts).toEqual([{ sessionID: "ses_resume", text: "ROUTE_FIRST" }])
+})
+
+test("a --continue startup prompt commits the configured model and variant instead of the saved model", async () => {
+  const run = await launch({ continue: true, prompt: "CONTINUE_ONCE" })
+  await using setup = run.setup
+  await setup.ready
+  await setup.waitFor(() => run.prompts.length > 0)
+  expect(run.switches).toEqual([{ model: { providerID: "demo", id: "model", variant: "high" } }])
+  expect(run.prompts).toEqual([{ sessionID: "ses_resume", text: "CONTINUE_ONCE" }])
+})
 
 test("a startup prompt sent to --session is not resubmitted by a later home view", async () => {
   const run = await launch({ sessionID: "ses_resume", prompt: "STARTUP_ONCE" })
@@ -68,6 +136,7 @@ test("a startup prompt sent to --session is not resubmitted by a later home view
 
   await setup.ready
   await setup.waitForFrame(() => run.prompts.length === 1, { maxPasses: 120 })
+  expect(run.switches).toEqual([{ model: { providerID: "demo", id: "model", variant: "high" } }])
   expect(run.prompts[0]).toEqual({ sessionID: "ses_resume", text: "STARTUP_ONCE" })
 
   setup.mockInput.pressKey("F6")

@@ -56,7 +56,11 @@ const TAB_PREFETCH_DELAY = 300
 const VIEW_RETRY_DELAY = 250
 const VIEW_RETRY_MAX_DELAY = 5_000
 
-export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimpleContext({
+export const {
+  use: useSessionTabs,
+  provider: SessionTabsProvider,
+  context: SessionTabsContext,
+} = createSimpleContext({
   name: "SessionTabs",
   init: () => {
     const route = useRoute()
@@ -402,6 +406,11 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
 
     return {
       enabled,
+      visited(sessionID: string) {
+        const target = root(sessionID)
+        // A close takes effect before its asynchronous storage write reaches the shared tab strip.
+        return enabled() && !cancelledTabs.has(target) && programSessions().has(target)
+      },
       tabs() {
         return state().tabs
       },

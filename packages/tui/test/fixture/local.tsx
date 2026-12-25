@@ -11,6 +11,8 @@ import { Keymap } from "../../src/context/keymap"
 import { LocationProvider, useLocation } from "../../src/context/location"
 import { PermissionProvider } from "../../src/context/permission"
 import { RouteProvider, useRoute } from "../../src/context/route"
+import { SessionTabsProvider, useSessionTabs } from "../../src/context/session-tabs"
+import { StorageProvider, useStorage } from "../../src/context/storage"
 import { ThemeProvider } from "../../src/context/theme"
 import { ToastProvider } from "../../src/ui/toast"
 import { DialogProvider, useDialog } from "../../src/ui/dialog"
@@ -50,6 +52,8 @@ export async function renderLocal(
   let data!: ReturnType<typeof useData>
   let location!: ReturnType<typeof useLocation>
   let dialog!: ReturnType<typeof useDialog>
+  let tabs!: ReturnType<typeof useSessionTabs>
+  let storage!: ReturnType<typeof useStorage>
 
   function Probe() {
     local = useLocal()
@@ -57,6 +61,8 @@ export async function renderLocal(
     data = useData()
     location = useLocation()
     dialog = useDialog()
+    tabs = useSessionTabs()
+    storage = useStorage()
     return <box />
   }
 
@@ -64,7 +70,7 @@ export async function renderLocal(
     () => (
       <TestTuiContexts paths={{ state: temporary.path }}>
         <ArgsProvider {...input.args}>
-          <ConfigProvider config={createTuiResolvedConfig(input.config)}>
+          <ConfigProvider config={createTuiResolvedConfig({ tabs: { mode: "off" }, ...input.config })}>
             <Keymap.Provider>
               <ThemeProvider mode="dark" source={{ discover: async () => ({}) }}>
                 <ToastProvider>
@@ -73,11 +79,15 @@ export async function renderLocal(
                       <DataProvider directory={directory}>
                         <LocationProvider>
                           <PermissionProvider>
-                            <LocalProvider>
-                              <DialogProvider>
-                                <Probe />
-                              </DialogProvider>
-                            </LocalProvider>
+                            <StorageProvider>
+                              <SessionTabsProvider>
+                                <LocalProvider>
+                                  <DialogProvider>
+                                    <Probe />
+                                  </DialogProvider>
+                                </LocalProvider>
+                              </SessionTabsProvider>
+                            </StorageProvider>
                           </PermissionProvider>
                         </LocationProvider>
                       </DataProvider>
@@ -101,10 +111,13 @@ export async function renderLocal(
     data,
     location,
     dialog,
+    tabs,
+    flushTabs: () => storage.flush(),
     events,
     state: temporary.path,
     async [Symbol.asyncDispose]() {
       setup.renderer.destroy()
+      await storage.flush()
       await temporary[Symbol.asyncDispose]()
     },
   }

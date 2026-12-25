@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { agent, model, renderLocal, session } from "../fixture/local"
 import { directory, json } from "../fixture/tui-client"
+import { until } from "../fixture/turn"
 
 test("new home drafts use the catalog default without changing existing session choices", async () => {
   await using setup = await renderLocal({
@@ -211,6 +212,165 @@ test("retains an unavailable saved session model instead of selecting a fallback
   expect(setup.local.model.selection()).toEqual({ providerID: "provider", modelID: "missing", variant: "high" })
   expect(setup.local.model.available()).toBe(false)
   expect(setup.data.session.get("ses_first")?.model).toEqual(selected)
+})
+
+test.each([
+  { models: [model("current", ["low"]), model("history")], expected: { modelID: "current", variant: undefined } },
+  { models: [model("history"), model("target", ["low"])], expected: { modelID: "target", variant: "low" } },
+  { models: [], expected: undefined },
+])("resume resolves against the delayed target catalog: $expected", async ({ models, expected }) => {
+  const target = { directory: "/other" }
+  const catalog = Promise.withResolvers<Response>()
+  const saved = { providerID: "provider", id: "history" }
+  await using setup = await renderLocal({
+    models: [model("first"), model("current", ["high"])],
+    sessions: [{ ...session("ses_first", saved), location: target }],
+    fetch: (url) => {
+      if (url.searchParams.get("location[directory]") !== target.directory) return
+      if (url.pathname === "/api/model") return catalog.promise
+      if (url.pathname === "/api/config")
+        return json([
+          { type: "document", info: { model: { providerID: "provider", model: "target", variant: "low" } } },
+        ])
+    },
+  })
+  setup.local.model.set({ providerID: "provider", modelID: "current" })
+  setup.local.model.variant.set("high")
+  setup.local.model.resume("ses_first")
+  setup.location.set(target)
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  await setup.data.session.sync("ses_first")
+  const loading = setup.data.location.sync(target)
+  try {
+    expect(setup.local.model.selection()).toBeUndefined()
+  } finally {
+    catalog.resolve(json({ location: target, data: models }))
+    await loading
+  }
+  expect(setup.local.model.selection()).toEqual(expected && { providerID: "provider", ...expected })
+  expect(setup.data.session.get("ses_first")?.model).toEqual(saved)
+})
+
+test("resuming an edited tab preserves its choice before and after model acknowledgment", async () => {
+  await using setup = await renderLocal({
+    config: { tabs: { mode: "on" } },
+    models: [model("first"), model("second"), model("history")],
+    sessions: [session("ses_first", { providerID: "provider", id: "history" })],
+    fetch: selectionMessage,
+  })
+  await setup.data.session.sync("ses_first")
+  function resume() {
+    setup.route.navigate({ type: "home" })
+    setup.local.model.resume("ses_first")
+    setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  }
+  resume()
+  expect(setup.local.model.current()?.modelID).toBe("first")
+  await setup.flushTabs()
+  setup.local.model.set({ providerID: "provider", modelID: "second" })
+  resume()
+  expect(setup.local.model.current()?.modelID).toBe("second")
+  setup.local.model.trackSessionCommit("ses_first", { providerID: "provider", id: "second" }, "build")
+  await publishSelection(setup, "build", "second")
+  resume()
+  expect(setup.local.model.current()?.modelID).toBe("second")
+  setup.local.model.set({ providerID: "provider", modelID: "first" })
+  setup.local.model.trackSessionCommit("ses_first", { providerID: "provider", id: "first" }, "build")
+  setup.local.model.set({ providerID: "provider", modelID: "second" })
+  await publishSelection(setup, "build", "first")
+  expect(setup.local.model.current()?.modelID).toBe("second")
+  setup.tabs.close("ses_first")
+  resume()
+  expect(setup.local.model.current()?.modelID).toBe("first")
+})
+
+test("a change back to the saved variant survives an earlier send registered after the edit", async () => {
+  const saved = { providerID: "provider", id: "second" }
+  await using setup = await renderLocal({
+    models: [model("second", ["high"])],
+    sessions: [session("ses_first", saved)],
+    fetch: selectionMessage,
+  })
+  await setup.data.session.sync("ses_first")
+  setup.local.model.variant.set("high")
+  setup.local.model.resume("ses_first")
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  // Prompt captures this selection before waiting for revert or an earlier admission.
+  const captured = { ...saved, variant: setup.local.model.variant.current() }
+  expect(captured.variant).toBe("high")
+  setup.local.model.variant.cycle()
+  expect(setup.local.model.variant.current()).toBeUndefined()
+  setup.local.model.trackSessionCommit("ses_first", captured, "build")
+  setup.events.emit({
+    id: `evt_${crypto.randomUUID()}_second`,
+    type: "session.model.selected",
+    created: 1,
+    durable: { aggregateID: "ses_first", seq: 1, version: 1 },
+    data: { sessionID: "ses_first", model: captured },
+  })
+  await until(() => setup.data.session.get("ses_first")?.model?.variant === "high")
+  expect(setup.local.model.selection()).toEqual({ providerID: "provider", modelID: "second", variant: undefined })
+})
+
+test("without tabs only the active page retains its manual selection on resume", async () => {
+  await using setup = await renderLocal({
+    config: { tabs: { mode: "off" } },
+    models: [model("first"), model("second"), model("history")],
+    sessions: [session("ses_first", { providerID: "provider", id: "history" })],
+    fetch: selectionMessage,
+  })
+  await setup.data.session.sync("ses_first")
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  setup.local.model.set({ providerID: "provider", modelID: "second" })
+  setup.local.model.trackSessionCommit("ses_first", { providerID: "provider", id: "second" }, "build")
+  setup.local.model.resume("ses_first")
+  expect(setup.local.model.current()?.modelID).toBe("second")
+  setup.route.navigate({ type: "home" })
+  setup.local.model.resume("ses_first")
+  setup.route.navigate({ type: "session", sessionID: "ses_first" })
+  await publishSelection(setup, "build", "second")
+  expect(setup.local.model.current()?.modelID).toBe("first")
+})
+
+test("new tabs retain only explicit home choices, not inherited defaults or unvisited shared tabs", async () => {
+  const selected = { providerID: "provider", id: "second" }
+  const choice = { providerID: "provider", modelID: "second" }
+  await using setup = await renderLocal({
+    config: { tabs: { mode: "on" } },
+    models: [model("first"), model("second", ["high"])],
+    sessions: [
+      session("ses_shared", selected),
+      session("ses_default", selected),
+      session("ses_variant", { ...selected, variant: "high" }),
+      session("ses_new", selected),
+    ],
+  })
+  async function create(id: string, variant?: string) {
+    await setup.data.session.sync(id)
+    setup.local.model.trackSessionCommit(id, { ...selected, variant }, "build")
+    setup.route.navigate({ type: "session", sessionID: id })
+    await setup.flushTabs()
+    setup.route.navigate({ type: "home" })
+  }
+  setup.tabs.open("ses_shared")
+  setup.local.model.set(choice)
+  await create("ses_new")
+  setup.local.model.set(choice, { inherited: true })
+  await create("ses_default")
+  setup.local.model.variant.set("high")
+  await create("ses_variant", "high")
+  setup.local.model.set({ providerID: "provider", modelID: "first" })
+  await setup.data.session.sync("ses_shared")
+  function resume(sessionID: string) {
+    setup.route.navigate({ type: "home" })
+    setup.local.model.resume(sessionID)
+    setup.route.navigate({ type: "session", sessionID })
+    return setup.local.model.selection()
+  }
+  expect(resume("ses_new")?.modelID).toBe("second")
+  expect(resume("ses_variant")).toEqual({ providerID: "provider", modelID: "second", variant: "high" })
+  expect(resume("ses_default")?.modelID).toBe("first")
+  expect(resume("ses_shared")?.modelID).toBe("first")
 })
 
 test("new-session fallback still skips unavailable CLI and recent models", async () => {

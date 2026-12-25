@@ -8,6 +8,7 @@ import { ClientContext } from "../context/client"
 import { DataContext } from "../context/data"
 import { COMMAND_PALETTE_COMMAND, Keymap, type KeymapCommand } from "../context/keymap"
 import { LocationContext } from "../context/location"
+import { LocalContext } from "../context/local"
 import { RouteContext } from "../context/route"
 import { useTheme } from "../context/theme"
 import { Locale } from "../util/locale"
@@ -28,6 +29,7 @@ export function CommandPaletteDialog() {
   const data = useContext(DataContext)
   const route = useContext(RouteContext)
   const location = useContext(LocationContext)
+  const local = useContext(LocalContext)
   const theme = useTheme().surface("dialog")
   const [filter, setFilter] = createSignal("")
 
@@ -83,6 +85,7 @@ export function CommandPaletteDialog() {
         searchFooter,
         value: `session:${session.id}`,
         onSelect: (dialog: DialogContext) => {
+          local?.model.resume(session.id)
           location?.set(session.location)
           route.navigate({ type: "session", sessionID: session.id })
           dialog.clear()

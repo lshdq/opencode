@@ -202,7 +202,8 @@ test.each(["first", "second"])(
         },
         packages: { prepare: async () => ({ directory: "" }) },
         terminalHandoff: async () => ({ renderer: setup.renderer, mode: "dark", complete: ready.resolve }),
-        args: { sessionID },
+        // Resume uses the launch selection, not the cached session model.
+        args: { sessionID, model: `demo/${initial}` },
         log: () => {},
       }).pipe(Effect.provide(Global.layerWith({ state: state.path })), Effect.provide(FileSystem.layerNoop({}))),
     )
