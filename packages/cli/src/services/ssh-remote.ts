@@ -1,4 +1,4 @@
-import { Cause, Effect, Fiber, type Redacted } from "effect"
+import { Cause, type Context, Effect, Fiber, type Redacted } from "effect"
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
@@ -6,6 +6,7 @@ import type { RemoteProfile, RemoteState } from "./remote-control"
 import { profiles, select } from "./ssh-remote-config"
 
 type Options = {
+  context: Context.Context<never>
   directory: string
   port: number
   password: Redacted.Redacted | undefined
@@ -19,20 +20,23 @@ type Options = {
 }
 
 export function createRemote(input: Options) {
+  // Control requests arrive outside Effect. Keep the server logger and clock across the handoff.
+  const runFork = Effect.runForkWith(input.context)
+  const runPromise = Effect.runPromiseWith(input.context)
   let active: Fiber.Fiber<void> | undefined
   let pending = Promise.resolve()
 
   // Serialize just the handoff. DNS, authentication, confirmation and reconnects run in the interruptible fiber.
   function change(name?: string) {
     const next = pending.then(async () => {
-      if (active) await Effect.runPromise(Fiber.interrupt(active))
+      if (active) await runPromise(Fiber.interrupt(active))
       active = undefined
       if (name === undefined) return input.notify({ phase: "off" })
       const selected = await select(input.directory, name, input.password).catch((error: Error) => {
         input.notify({ phase: "error", message: error.message })
         throw error
       })
-      active = Effect.runFork(
+      active = runFork(
         supervise({
           ...selected,
           lease: input.lease,
@@ -75,32 +79,31 @@ type Session = Pick<Options, "lease" | "notify"> & {
   }
 }
 
+const backoff = [1, 2, 4, 8, 16]
+
 export const supervise = Effect.fnUntraced(function* (session: Session) {
   const profile = session.profile
-  let delay = 1000
-  let recovery: number | undefined
+  let retries = 0
+  let recovering = false
   while (true) {
     session.notify({ phase: "connecting", profile })
-    const result = yield* attempt(session).pipe(
+    const result = yield* attempt(session, recovering).pipe(
       Effect.scoped,
       Effect.catch((failure) => Effect.succeed({ connected: false, failure })),
     )
     if (result.connected) {
-      delay = 1000
-      // sshd may still hold the previous listener. Allow five extra retries after a real connection only.
-      recovery = 5
+      recovering = true
+      retries = 0
     }
     const message = messages[result.failure]
-    if (result.failure !== "network") {
-      if (recovery === undefined || (result.failure !== "forward" && result.failure !== "timeout"))
-        return session.notify({ phase: "error", profile, message })
-      if (recovery === 0)
-        return session.notify({ phase: "error", profile, message: `${message} Automatic recovery limit reached.` })
-      recovery--
+    if (!recovering && result.failure !== "network") {
+      yield* Effect.logWarning("SSH remote tunnel failed", { failure: result.failure })
+      return session.notify({ phase: "error", profile, message })
     }
-    session.notify({ phase: "retrying", profile, message: `${message} Retrying…` })
-    yield* Effect.sleep(delay)
-    delay = Math.min(delay * 2, 30_000)
+    const seconds = backoff[retries++] ?? (recovering ? 60 : 30)
+    yield* Effect.logWarning("SSH remote tunnel retrying", { failure: result.failure, retrySeconds: seconds })
+    session.notify({ phase: "retrying", profile, message: `${message} Retrying in ${seconds}s…` })
+    yield* Effect.sleep(seconds * 1000)
   }
 })
 
@@ -109,7 +112,7 @@ const policy = Effect.catchCause((cause: Cause.Cause<Error>) =>
   Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.fail("policy" as const),
 )
 
-const attempt = Effect.fnUntraced(function* (session: Session) {
+const attempt = Effect.fnUntraced(function* (session: Session, recovering: boolean) {
   yield* session.lease.check.pipe(policy)
   const ssh = yield* Effect.acquireRelease(
     Effect.try({ try: session.open, catch: () => "launch" as const }),
@@ -128,6 +131,7 @@ const attempt = Effect.fnUntraced(function* (session: Session) {
     yield* session.lease.enable({ id, passwordDigest: session.passwordDigest }).pipe(policy)
     connected = true
     session.notify({ phase: "connected", profile: session.profile })
+    if (recovering) yield* Effect.logInfo("SSH remote tunnel recovered")
     yield* session.lease.revoked(id)
     return "policy" as const
   })

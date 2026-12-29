@@ -245,12 +245,14 @@ const processEffect = Effect.fnUntraced(function* (options: Options, credentials
         NetAddress.isInetAddress(server.address)
       ) {
         const { createRemote } = yield* Effect.promise(() => import("./services/ssh-remote"))
+        const context = yield* Effect.context()
         const port = server.address.port
         return yield* serveRemote({
           stdin: process.stdin,
           stdout: process.stdout,
           create: (notify) =>
             createRemote({
+              context,
               directory: global.config,
               port,
               password: credentials.password,

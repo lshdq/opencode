@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { Effect, Redacted } from "effect"
+import { Context, Effect, Logger, Redacted } from "effect"
 import { createHash } from "node:crypto"
 import path from "node:path"
 import { createRemote } from "../src/services/ssh-remote"
@@ -17,7 +17,10 @@ test("profiles share the original password without exposing it or its digest to 
   const states: unknown[] = []
   const password = Redacted.make(secret)
   const credentials: string[] = []
+  const logs: unknown[] = []
+  const logger = Logger.make((entry) => logs.push(entry.message))
   const remote = createRemote({
+    context: Context.make(Logger.CurrentLoggers, new Set([logger])),
     directory: root.path,
     port: 51512,
     password,
@@ -54,6 +57,7 @@ test("profiles share the original password without exposing it or its digest to 
   await denied.promise
   await remote.stop()
   expect(credentials).toEqual([])
+  expect(logs).toEqual([["SSH remote tunnel failed", { failure: "policy" }]])
   expect(states.at(-2)).toMatchObject({ phase: "error", message: expect.stringContaining("policy") })
   expect(JSON.stringify(states)).not.toContain(secret)
   expect(JSON.stringify(states)).not.toContain(digest)
@@ -65,6 +69,7 @@ test("missing and blank passwords allow listing but fail before checking policy 
   await Bun.write(path.join(root.path, "remote.jsonc"), JSON.stringify({ profiles: { test: profile } }))
   for (const password of [undefined, Redacted.make(""), Redacted.make(" \t\n ")]) {
     const remote = createRemote({
+      context: Context.empty(),
       directory: root.path,
       port: 51512,
       password,
