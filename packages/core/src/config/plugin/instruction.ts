@@ -124,7 +124,7 @@ export const Plugin = define({
         const patterns = [...new Set(entries.flatMap((entry) => entry.info.instructions ?? []))].map((pattern) => {
           if (pattern.startsWith("https://") || pattern.startsWith("http://"))
             return { type: "remote" as const, pattern }
-          const input = pattern.startsWith("~/") ? join(global.home, pattern.slice(2)) : pattern
+          const input = FSUtil.expandHome(pattern, global.home)
           const absolute = isAbsolute(input)
           // Absolute directory globs start from their literal ancestor; relative patterns walk upward.
           const parts = absolute ? dirname(input).split(/[/\\]/) : []
@@ -290,7 +290,7 @@ export const Plugin = define({
               loaded.current.type === "available" ? loaded.current.files.map((item) => item.path) : "unavailable",
           })
         },
-        (effect, ..._args: [file?: string]) => lock.withPermit(effect),
+        (effect, _file?: string) => lock.withPermit(effect),
       )
 
       // Editor saves arrive as bursts of watcher events; settle before rescanning once. Subscribe

@@ -92,6 +92,7 @@ mod native {
             .max_response_header_size(DEFAULT_INPUT_BUFFER_SIZE - 1)
             .max_idle_connections(DEFAULT_MAX_IDLE_CONNECTIONS)
             .max_idle_connections_per_host(DEFAULT_MAX_IDLE_CONNECTIONS_PER_HOST)
+            .middleware(crate::body::GzipMiddleware)
     }
 
     /// Widens a config builder's buffers to `64 KiB + 1` input (`64 KiB` max response headers,
@@ -296,15 +297,15 @@ mod native {
     }
 
     fn finish_client_config(store: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        // Choose aws-lc-rs explicitly for ECDSA P-521 root CA support; ring omits it.
         Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .expect("default TLS protocol versions")
-                .with_root_certificates(store)
-                .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("default TLS protocol versions")
+            .with_root_certificates(store)
+            .with_no_client_auth(),
         )
     }
 

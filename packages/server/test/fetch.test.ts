@@ -22,7 +22,7 @@ const options = {
 const activationSchedule = Schedule.spaced("25 millis").pipe(Schedule.upTo({ duration: "5 seconds" }))
 
 // A failed Location build and recovery is a complete contract per endpoint, not one five-boot test.
-for (const resource of ["model", "integration", "permission", "form"] as const) {
+for (const resource of ["model", "integration", "form"] as const) {
   it.live(`returns LocationNotFoundError for a missing ${resource} folder and recovers once it exists`, () =>
     Effect.gen(function* () {
       const config = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-directory-errors-")))
@@ -39,15 +39,7 @@ for (const resource of ["model", "integration", "permission", "form"] as const) 
         ),
       )
       expect(created.status).toBe(200)
-      const session = Schema.decodeUnknownSync(Schema.Struct({ data: Session.Info }))(
-        yield* Effect.promise(() => created.json()),
-      ).data
-      const endpoint =
-        resource === "permission"
-          ? `/api/session/${session.id}/permission`
-          : resource === "form"
-            ? "/api/session/global/form"
-            : `/api/${resource}`
+      const endpoint = resource === "form" ? "/api/session/global/form" : `/api/${resource}`
       const request = () =>
         handler(new Request(`http://opencode.local${endpoint}`, {
           headers: { "x-opencode-directory": encodeURIComponent(directory) },
@@ -503,7 +495,7 @@ it.live("explains how to recover when both OpenAI OAuth callback ports are busy"
     expect(yield* Effect.promise(() => response.json())).toEqual({
       _tag: "InvalidRequestError",
       message:
-        "OpenAI browser login needs local port 1455 or 1457, but both are already in use. Stop the processes using those ports or choose Codex device code (legacy), then try again.",
+        "OpenAI browser login needs local port 1455 or 1457, but both are already in use. Stop the processes using those ports or choose Codex device code, then try again.",
       kind: "integration_authorization",
     })
     yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))

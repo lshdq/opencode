@@ -152,6 +152,9 @@ type State = {
   finishedTools: Set<string>
   toolMessages: Set<string>
   quietText: Map<string, Array<{ partID: string; text: string }>>
+  // Replies whose text already rendered with tools hidden. Settlement and the live terminal event can both reach a
+  // reply, in either order; only the first renders it.
+  quietRendered: Set<string>
   skillMessages: Set<string>
   shellCommands: Map<string, string>
   /** Best-effort origin directory for shell lifecycle reconciliation. */
@@ -531,6 +534,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     finishedTools: new Set(),
     toolMessages: new Set(),
     quietText: new Map(),
+    quietRendered: new Set(),
     skillMessages: new Set(),
     shellCommands: new Map(),
     shellLocations: new Map(),
@@ -845,7 +849,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   const flushQuietText = (messageID: string) => {
     const parts = state.quietText.get(messageID)
     state.quietText.delete(messageID)
-    if (!parts || state.toolMessages.has(messageID)) return
+    if (!parts || state.toolMessages.has(messageID) || state.quietRendered.has(messageID)) return
+    state.quietRendered.add(messageID)
     write(
       parts
         .filter((part) => part.text)
@@ -1008,6 +1013,10 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     state.messageIDs.add(message.id)
     const hasTools = message.content.some((item) => item.type === "tool")
     if (hasTools) rememberToolMessage(message.id)
+    // With tools hidden, live text was buffered rather than rendered, so a finished reply renders whole, once, and
+    // drops its buffer. A running one is left to the live terminal event.
+    const quiet = !showTools() && !hasTools && render
+    const quietWhole = quiet && message.time.completed !== undefined && !state.quietRendered.has(message.id)
     let textOrdinal = 0
     let reasoningOrdinal = 0
     for (const item of message.content) {
@@ -1015,12 +1024,13 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         const fragment = fragmentRef(message.id, "text", textOrdinal++)
         const visible = render && (showTools() || !hasTools)
         const update = state.fragments.project(fragment, item.text, visible)
-        if (visible && item.text.length > update.previous.length)
+        const text = !quiet ? item.text.slice(update.previous.length) : quietWhole ? item.text : ""
+        if (visible && text)
           write([
             {
               kind: "assistant",
               source: "assistant",
-              text: item.text.slice(update.previous.length),
+              text,
               phase: "progress",
               messageID: message.id,
               partID: fragment.partID,
@@ -1045,6 +1055,10 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
         continue
       }
       renderTool(message.id, item, render)
+    }
+    if (quietWhole) {
+      state.quietRendered.add(message.id)
+      state.quietText.delete(message.id)
     }
     if (message.error && !state.errors.has(message.id)) {
       state.errors.add(message.id)
@@ -1303,8 +1317,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     if (!current(attempt)) return
     const client = attempt.client
     if (catalogEvents.has(event.type)) {
-      if (input.location && event.location && event.location.directory !== input.location.directory)
-        return
+      if (input.location && event.location && event.location.directory !== input.location.directory) return
       void refreshCatalog(attempt)
       return
     }
@@ -2226,6 +2239,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.finishedTools.clear()
       state.toolMessages.clear()
       state.quietText.clear()
+      state.quietRendered.clear()
       state.skillMessages.clear()
       state.activeCompaction = undefined
       state.errors.clear()

@@ -238,16 +238,17 @@ describe("ConfigInstructionPlugin.Plugin", () => {
         const absolute = path.join(tmp.path, "extra", "rule.md")
         const homeFile = path.join(home, "home.md")
         const nestedHomeFile = path.join(home, "notes", "projects", "memory.md")
+        const backslash = path.join(home, "backslash.md")
         const agent = path.join(project, "AGENTS.md")
         return Effect.gen(function* () {
           yield* Effect.promise(async () => {
             await Promise.all(
-              [near, far, absolute, homeFile, agent, nestedHomeFile].map((file) =>
+              [near, far, absolute, homeFile, agent, nestedHomeFile, backslash].map((file) =>
                 fs.mkdir(path.dirname(file), { recursive: true }),
               ),
             )
             await Promise.all(
-              [near, far, absolute, homeFile, agent, nestedHomeFile].map((file, index) =>
+              [near, far, absolute, homeFile, agent, nestedHomeFile, backslash].map((file, index) =>
                 fs.writeFile(file, `rule ${index}`),
               ),
             )
@@ -256,7 +257,10 @@ describe("ConfigInstructionPlugin.Plugin", () => {
           const initial = yield* readInitial(yield* discovery.load())
           const files = yield* discovery.list()
           if (!Array.isArray(files)) throw new Error("Instruction source unexpectedly unavailable")
-          expect(files.map((item) => item.path)).toEqual([agent, near, far, absolute, homeFile, nestedHomeFile])
+          expect(files.map((item) => item.path)).toEqual([
+            agent, near, far, absolute, homeFile, nestedHomeFile,
+            ...(process.platform === "win32" ? [backslash] : []),
+          ])
           expect(initial.text).toContain(`Instructions from: ${near}\nrule 0`)
           expect(initial.text).toContain(`Instructions from: ${far}\nrule 1`)
 
@@ -282,6 +286,7 @@ describe("ConfigInstructionPlugin.Plugin", () => {
                       "~/home.md",
                       agent,
                       "~/notes/**/*.md",
+                      "~\\backslash.md",
                     ],
                   }),
                 }),

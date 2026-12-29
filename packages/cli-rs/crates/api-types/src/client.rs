@@ -71,6 +71,12 @@ pub fn plugin_gui(input: &PluginGuiInput) -> Call<PluginGuiOutput> {
         call.query("location", value);
     }
     call.query("id", &input.id);
+    if let Some(value) = &input.include {
+        call.query("include", value);
+    }
+    if let Some(value) = &input.revision {
+        call.query("revision", value);
+    }
     call
 }
 
@@ -563,6 +569,35 @@ pub fn experimental_session_export(input: &ExperimentalSessionExportInput) -> Ca
     if let Some(value) = &input.sanitize {
         call.query("sanitize", value);
     }
+    call
+}
+
+/// `POST /api/experimental/session/:sessionID/side` (`side.create`)
+pub fn experimental_session_side_create(
+    input: &ExperimentalSessionSideCreateInput,
+) -> Call<ExperimentalSessionSideCreateOutput> {
+    let mut call = Call::new("POST", String::new(), Reply::Data, 200, &[400, 401, 404]);
+    call.path = format!("/api/experimental/session/{}/side", call.param(&input.session_id));
+    call.object();
+    call.field("question", &input.question);
+    call
+}
+
+/// `GET /api/experimental/session/:sessionID/side` (`side.list`)
+pub fn experimental_session_side_list(
+    input: &ExperimentalSessionSideListInput,
+) -> Call<ExperimentalSessionSideListOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Data, 200, &[400, 401, 404]);
+    call.path = format!("/api/experimental/session/{}/side", call.param(&input.session_id));
+    call
+}
+
+/// `GET /api/experimental/session/:sessionID/side/metadata` (`side.metadata`)
+pub fn experimental_session_side_metadata(
+    input: &ExperimentalSessionSideMetadataInput,
+) -> Call<ExperimentalSessionSideMetadataOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Data, 200, &[400, 401, 404]);
+    call.path = format!("/api/experimental/session/{}/side/metadata", call.param(&input.session_id));
     call
 }
 
@@ -2006,42 +2041,6 @@ pub fn experimental_artifacts_view(input: &ExperimentalArtifactsViewInput) -> Ca
     call
 }
 
-/// `GET /api/experimental/secret` (`secret.list`)
-pub fn experimental_secret_list(input: &ExperimentalSecretListInput) -> Call<ExperimentalSecretListOutput> {
-    let mut call = Call::new("GET", "/api/experimental/secret".to_owned(), Reply::Data, 200, &[400, 401, 403]);
-    if let Some(value) = &input.project_id {
-        call.query("projectID", value);
-    }
-    if let Some(value) = &input.scope {
-        call.query("scope", value);
-    }
-    call
-}
-
-/// `PUT /api/experimental/secret` (`secret.set`)
-pub fn experimental_secret_set(input: &ExperimentalSecretSetInput) -> Call<ExperimentalSecretSetOutput> {
-    let mut call = Call::new("PUT", "/api/experimental/secret".to_owned(), Reply::Data, 200, &[400, 401, 403]);
-    call.object();
-    call.field("name", &input.name);
-    call.field("value", &input.value);
-    call.field("scope", &input.scope);
-    if let Some(value) = &input.project_id {
-        call.field("projectID", value);
-    }
-    call
-}
-
-/// `DELETE /api/experimental/secret` (`secret.remove`)
-pub fn experimental_secret_remove(input: &ExperimentalSecretRemoveInput) -> Call<()> {
-    let mut call = Call::new("DELETE", "/api/experimental/secret".to_owned(), Reply::Empty, 204, &[400, 401, 403]);
-    call.query("name", &input.name);
-    call.query("scope", &input.scope);
-    if let Some(value) = &input.project_id {
-        call.query("projectID", value);
-    }
-    call
-}
-
 /// `GET /api/experimental/job` (`job.list`)
 pub fn experimental_job_list(input: &ExperimentalJobListInput) -> Call<ExperimentalJobListOutput> {
     let mut call = Call::new("GET", "/api/experimental/job".to_owned(), Reply::Data, 200, &[400, 401, 404]);
@@ -2296,11 +2295,6 @@ pub fn experimental_space_unsubscribe(input: &ExperimentalSpaceUnsubscribeInput)
 /// `POST /api/experimental/space/reset` (`space.reset`)
 pub fn experimental_space_reset() -> Call<()> {
     Call::new("POST", "/api/experimental/space/reset".to_owned(), Reply::Empty, 204, &[400, 401])
-}
-
-/// `POST /api/experimental/location/scratch` (`location.scratch`)
-pub fn experimental_location_scratch() -> Call<ExperimentalLocationScratchOutput> {
-    Call::new("POST", "/api/experimental/location/scratch".to_owned(), Reply::Json, 200, &[400, 401, 403, 404, 503])
 }
 
 /// `GET /api/shell` (`list`)
@@ -2616,7 +2610,13 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
         })()),
         "plugin.list" => Some((|| Ok(plugin_list(&PluginListInput { location: field(input, "location")? }).cast()))()),
         "plugin.gui" => Some((|| {
-            Ok(plugin_gui(&PluginGuiInput { location: field(input, "location")?, id: field(input, "id")? }).cast())
+            Ok(plugin_gui(&PluginGuiInput {
+                location: field(input, "location")?,
+                id: field(input, "id")?,
+                include: field(input, "include")?,
+                revision: field(input, "revision")?,
+            })
+            .cast())
         })()),
         "plugin.check" => Some((|| {
             Ok(plugin_check(&PluginCheckInput { location: field(input, "location")?, target: field(input, "target")? })
@@ -2898,6 +2898,25 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
             Ok(experimental_session_export(&ExperimentalSessionExportInput {
                 session_id: field(input, "sessionID")?,
                 sanitize: field(input, "sanitize")?,
+            })
+            .cast())
+        })()),
+        "experimental.session.side.create" => Some((|| {
+            Ok(experimental_session_side_create(&ExperimentalSessionSideCreateInput {
+                session_id: field(input, "sessionID")?,
+                question: field(input, "question")?,
+            })
+            .cast())
+        })()),
+        "experimental.session.side.list" => Some((|| {
+            Ok(experimental_session_side_list(&ExperimentalSessionSideListInput {
+                session_id: field(input, "sessionID")?,
+            })
+            .cast())
+        })()),
+        "experimental.session.side.metadata" => Some((|| {
+            Ok(experimental_session_side_metadata(&ExperimentalSessionSideMetadataInput {
+                session_id: field(input, "sessionID")?,
             })
             .cast())
         })()),
@@ -3621,30 +3640,6 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
             })
             .cast())
         })()),
-        "experimental.secret.list" => Some((|| {
-            Ok(experimental_secret_list(&ExperimentalSecretListInput {
-                project_id: field(input, "projectID")?,
-                scope: field(input, "scope")?,
-            })
-            .cast())
-        })()),
-        "experimental.secret.set" => Some((|| {
-            Ok(experimental_secret_set(&ExperimentalSecretSetInput {
-                name: field(input, "name")?,
-                value: field(input, "value")?,
-                scope: field(input, "scope")?,
-                project_id: field(input, "projectID")?,
-            })
-            .cast())
-        })()),
-        "experimental.secret.remove" => Some((|| {
-            Ok(experimental_secret_remove(&ExperimentalSecretRemoveInput {
-                name: field(input, "name")?,
-                scope: field(input, "scope")?,
-                project_id: field(input, "projectID")?,
-            })
-            .cast())
-        })()),
         "experimental.job.list" => Some((|| {
             Ok(experimental_job_list(&ExperimentalJobListInput {
                 session_id: field(input, "sessionID")?,
@@ -3780,7 +3775,6 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
             .cast())
         })()),
         "experimental.space.reset" => Some((|| Ok(experimental_space_reset().cast()))()),
-        "experimental.location.scratch" => Some((|| Ok(experimental_location_scratch().cast()))()),
         "shell.list" => Some((|| Ok(shell_list(&ShellListInput { location: field(input, "location")? }).cast()))()),
         "shell.create" => Some((|| {
             Ok(shell_create(&ShellCreateInput {

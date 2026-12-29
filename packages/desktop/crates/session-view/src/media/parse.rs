@@ -158,7 +158,11 @@ pub fn media_folders(codes: &[(&str, Option<&str>)]) -> HashMap<String, String> 
 const PARSER_MAX_BLOCK_DEPTH: usize = 1024;
 
 fn md_options() -> Options {
-    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+    Options::ENABLE_TABLES
+        | Options::TABLES_INTERRUPT_PARAGRAPH
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::STRIKETHROUGH_DOUBLE_TILDE
+        | Options::ENABLE_TASKLISTS
 }
 
 #[inline]
